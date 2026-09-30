@@ -1,0 +1,11 @@
+{
+    "description": "F5 triggers dictation start and stop",
+    "manipulators": [
+        {
+            "from": { "key_code": "f5" },
+            "to": [{ "shell_command": "osascript -e 'display notification \"Starting dictation\" with title \"Saxon\"'; $HOME/Applications/Saxon/saxdictationctl start" }],
+            "to_after_key_up": [{ "shell_command": "osascript -e 'display notification \"Stopping dictation\" with title \"Saxon\"'; $HOME/Applications/Saxon/saxdictationctl stop" }],
+            "type": "basic"
+        }
+    ]
+}

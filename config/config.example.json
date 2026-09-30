@@ -1,0 +1,60 @@
+{
+  "daemon": {
+    "socket_path": "/tmp/saxdictationd.sock",
+    "log_level": "info",
+    "log_path": "~/Library/Logs/saxdictationd.log"
+  },
+  "audio": {
+    "sample_rate": 16000,
+    "channels": 1,
+    "format": "s16",
+    "ffmpeg_path": "/opt/homebrew/bin/ffmpeg",
+    "input_device": null
+  },
+  "whisper": {
+    "model_dir": "~/Library/Application Support/Saxon/models",
+    "language": "en",
+    "temperature": 0.0,
+    "max_tokens": 0,
+    "threads": 4
+  },
+  "models": [
+    {
+      "name": "tiny",
+      "path": "ggml-tiny.bin",
+      "description": "Fastest, lowest accuracy"
+    },
+    {
+      "name": "Whisper Small",
+      "path": "ggml-small.bin",
+      "description": "Fast, lower accuracy"
+    },
+    {
+      "name": "Whisper Medium",
+      "path": "ggml-medium.bin",
+      "description": "Balanced speed and accuracy"
+    },
+    {
+      "name": "Whisper Large",
+      "path": "ggml-large-v3.bin",
+      "description": "Best accuracy, slower"
+    }
+  ],
+  "model_management": {
+    "warm_mode": false,
+    "inactivity_timeout_seconds": 300,
+    "auto_reload": true,
+    "max_models_on_disk": 2,
+    "selected_model": null
+  },
+  "history": {
+    "database_path": "~/Library/Application Support/Saxon/history.db",
+    "retention_mode": "days",
+    "retention_days": 30,
+    "retention_count": 100,
+    "retain_audio": false
+  },
+  "ui": {
+    "theme": "system"
+  }
+}

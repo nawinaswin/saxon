@@ -1,0 +1,6 @@
+- name of app + name of drop down
+- recording button fix size and colour 
+- cursor loss of focus mid generation or during recording dont past let manual paste
+- add keep mic warm repo
+- add online transcript with custom endpoints
+- add cursor animation

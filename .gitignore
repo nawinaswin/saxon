@@ -1,0 +1,48 @@
+# Build artifacts
+build/
+cmake-build-*/
+daemon/Testing/
+*.o
+*.a
+*.so
+*.dylib
+*.dylib.dSYM/
+*.exe
+*.out
+
+# Compiled binaries
+
+# Xcode
+DerivedData/
+*.xcodeproj/
+*.xcworkspace/
+*.pbxuser
+*.mode1v3
+*.mode2v3
+*.perspectivev3
+xcuserdata/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# IDE
+.idea/
+.vscode/
+
+# Local config
+config/local.json
+
+# Logs
+logs/*.log
+*.log
+
+# Models (downloaded separately)
+models/*.bin
+models/*.tiktoken
+
+# SQLite
+*.db
+*.db-shm
+*.db-wal
