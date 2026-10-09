@@ -4,6 +4,21 @@ import AVFoundation
 @MainActor
 class AppState: ObservableObject {
     @Published var daemonState: DaemonState = .stopped
+
+    private let cursorOverlayManager = CursorOverlayManager.shared
+    @Published var cursorAnimationEnabled: Bool {
+        didSet {
+            preferences.set(cursorAnimationEnabled, forKey: "cursorAnimationEnabled")
+            cursorOverlayManager.setEnabled(cursorAnimationEnabled)
+            synchronizeCursorOverlay()
+        }
+    }
+    @Published var menuBarAnimationEnabled: Bool {
+        didSet {
+            preferences.set(menuBarAnimationEnabled, forKey: "menuBarAnimationEnabled")
+            AnimatedMenuBarIcon.shared.setAnimationEnabled(menuBarAnimationEnabled)
+        }
+    }
     // The model the user picked. This is a saved preference: it survives the app
     // quitting and does not imply the model is loaded.
     @Published var selectedModel = ""
@@ -21,10 +36,40 @@ class AppState: ObservableObject {
     @Published var playingEntryID: Int64?
     @Published var availableModels: [DaemonModelInfo] = []
     @Published var modelStorage: ModelStorage?
+    @Published var modelInventoryError: String?
+    @Published var isRefreshingModels = false
     @Published var audioDevices: [AudioInputDevice] = []
     // Empty means "follow the system default", which is also the initial state.
     @Published var inputDevice = ""
     @Published var isChangingInputDevice = false
+    // Cloud transcription settings, as the daemon holds them. Nil until they
+    // have been read, which the settings tab shows as a loading state.
+    @Published var cloudSettings: CloudSettings?
+    // The daemon's own verdict on whether the next recording will be transcribed
+    // by the provider, taken from `status` so it stays correct even when the
+    // Cloud tab was never opened. Nil until the daemon has answered.
+    @Published var cloudConfigured: Bool?
+    @Published var isSavingCloud = false
+    @Published var isTestingCloud = false
+    // The outcome of the last connection test, kept with its state so a later
+    // refresh cannot leave a stale success on screen.
+    @Published var cloudTestResult: String?
+    @Published var cloudTestSucceeded: Bool?
+    // How finished text reaches the user, as the daemon holds it. Nil until it
+    // has answered, which the popover and settings show as "Copy" until then.
+    @Published var outputModeSettings: OutputModeSettings?
+    @Published var isChangingOutputMode = false
+    // Kept apart from outputModeSettings so a `get_input_injection` reply can
+    // refresh the permission without also claiming to know the mode.
+    @Published var injectionStatus: InjectionStatus?
+    // The local engine choice: "whisper" or "voz". Read from the daemon
+    // rather than cached, for the same reason the cloud settings are.
+    @Published var transcriptionEngine = "whisper"
+    // The Voz helper and model state, from the status poll.
+    @Published var vozStatus: VozStatus?
+    @Published var isChangingEngine = false
+    @Published var isDownloadingVoz = false
+    @Published var vozDownloadElapsed: TimeInterval = 0
     @Published var connectionError: String?
     @Published var operationError: String?
     @Published var isLoadingModel = false
@@ -33,16 +78,53 @@ class AppState: ObservableObject {
 
     var modelIsBusy: Bool { isLoadingModel || modelState.isChanging }
 
-    // A model that is selected but not resident is neither ready nor absent, so
-    // the popover says so instead of borrowing the ready colour.
+    /// Where dictation output goes. Falls back to the clipboard, which is what a
+    /// daemon that cannot stream does anyway, so the control never shows a mode
+    /// the daemon is not honouring.
+    var outputMode: OutputMode { outputModeSettings?.outputMode ?? .clipboard }
+
+    /// Whether streaming can actually type: the mode has to be stream *and* the
+    /// daemon has to be allowed to send keystrokes. Without both, choosing stream
+    /// would promise text that never arrives.
+    var streamingNeedsPermission: Bool {
+        outputMode == .stream && injectionStatus?.available != true
+    }
+
+    /// Used to explain missing access, never to block a fresh daemon check.
+    var canSelectStreaming: Bool { injectionStatus?.available ?? true }
+
+    /// Whether a recording can be transcribed right now. A ready cloud provider
+    /// counts on its own: it replaces the local engine, so no local model has to
+    /// be selected or resident for dictation to work.
+    ///
+    /// The daemon's answer is preferred over the settings this app holds, so a
+    /// change made from the CLI or by editing the config file is noticed too.
+    var cloudTranscriptionReady: Bool {
+        cloudConfigured ?? (cloudSettings?.isActive ?? false)
+    }
+
+    var usesVoz: Bool { transcriptionEngine == "voz" && !cloudTranscriptionReady }
+
+    var hasTranscriptionModel: Bool {
+        cloudTranscriptionReady || (usesVoz ? vozStatus?.available == true :
+            (modelState.canTranscribe || !selectedModel.isEmpty))
+    }
+
+    /// A model that is selected but not resident is neither ready nor absent, so
+    /// the popover says so instead of borrowing the ready colour.
     var modelIsSelectedButNotLoaded: Bool {
-        !selectedModel.isEmpty && !modelState.isResident && !modelState.isChanging
+        !selectedModel.isEmpty && !modelState.isResident && !modelState.isChanging &&
+            !cloudTranscriptionReady && !usesVoz
     }
 
     /// The short status shown on the menu bar row.
     var statusLabel: String {
         guard daemonState == .ready else { return daemonState.displayName }
-        guard !selectedModel.isEmpty else { return "No Model" }
+        if usesVoz { return vozStatus?.available == true ? "Ready" : "Voz Unavailable" }
+        // Cloud transcription standing in for a local model counts as ready,
+        // because a recording will be transcribed either way.
+        guard !selectedModel.isEmpty || cloudTranscriptionReady else { return "No Model" }
+        if cloudTranscriptionReady && selectedModel.isEmpty { return "Cloud" }
         return modelIsSelectedButNotLoaded ? "Model Not Loaded" : "Ready"
     }
 
@@ -86,29 +168,45 @@ class AppState: ObservableObject {
     var canTranscribe: Bool {
         // A selected model is enough: the daemon loads it when it is not
         // already resident, so transcription is not blocked on a cold start.
-        let hasModelToUse = modelState.canTranscribe || !selectedModel.isEmpty
+        // A ready cloud provider needs neither a selection nor a local load.
         return hasPendingRecording && !isRecording && !isChangingRecording &&
-            !transcriptionIsBusy && !modelIsBusy && hasModelToUse
+            !transcriptionIsBusy && !modelIsBusy && !isDownloadingVoz && hasTranscriptionModel
     }
 
     private var statusTask: Task<Void, Never>?
+    private var detailsTask: Task<Void, Never>?
     private var confirmationTask: Task<Void, Never>?
     private var modelLoadTask: Task<Void, Never>?
     private var modelLoadStartedAt: Date?
     private var audioPlayer: AVAudioPlayer?
     private let client: DaemonClient
+    let preferences: UserDefaults
+    private let copyTranscription: (String) -> Bool
     private var stateRevision = 0
+    private var operationErrorCode: String?
     private var isConnecting = false
 
-    init(client: DaemonClient = .shared, startPolling: Bool = true) {
+    init(client: DaemonClient = .shared, startPolling: Bool = true,
+         preferences: UserDefaults = .standard,
+         copyTranscription: @escaping (String) -> Bool = { text in
+             NSPasteboard.general.clearContents()
+             return NSPasteboard.general.setString(text, forType: .string)
+         }) {
         self.client = client
+        self.preferences = preferences
+        self.copyTranscription = copyTranscription
+        cursorAnimationEnabled = preferences.object(forKey: "cursorAnimationEnabled") as? Bool ?? true
+        menuBarAnimationEnabled = preferences.object(forKey: "menuBarAnimationEnabled") as? Bool ?? true
+        cursorOverlayManager.setEnabled(cursorAnimationEnabled)
+        AnimatedMenuBarIcon.shared.setAnimationEnabled(menuBarAnimationEnabled)
         // The daemon's copy is authoritative, but painting the last known
         // selection immediately means the popover never opens claiming no model
         // was ever picked.
-        selectedModel = UserDefaults.standard.string(forKey: Self.selectedModelCacheKey) ?? ""
+        selectedModel = preferences.string(forKey: Self.selectedModelCacheKey) ?? ""
         if startPolling {
             Task { await connect() }
             startStatusPolling()
+            cursorOverlayManager.startMonitoring()
         }
     }
 
@@ -118,16 +216,22 @@ class AppState: ObservableObject {
         guard !isConnecting else { return }
         isConnecting = true
         defer { isConnecting = false }
-        if await refreshStatus() {
-            await loadModels()
-            await loadHistory()
-        }
+        _ = await refreshStatus()
+        // These independent replies can still work if another status field is
+        // unsupported. Do not hide the catalog behind a status decoding failure.
+        await loadModels()
+        await loadHistory()
+        await loadOutputMode()
+        cursorOverlayManager.refreshAccessibility()
     }
 
     func startRecording() async {
         guard !isChangingRecording, !isRecording, !hasPendingRecording else { return }
         isChangingRecording = true
-        defer { isChangingRecording = false }
+        defer {
+            isChangingRecording = false
+            synchronizeCursorOverlay()
+        }
         if let response = await sendOperation(.startRecording) {
             updateState(from: response)
             isRecording = true
@@ -152,6 +256,8 @@ class AppState: ObservableObject {
         // in the daemon's pending slot until transcription succeeds or discard.
         if response != nil && canTranscribe {
             await transcribeRecording()
+        } else {
+            synchronizeCursorOverlay()
         }
     }
 
@@ -165,12 +271,25 @@ class AppState: ObservableObject {
 
     func transcribeRecording() async {
         guard canTranscribe else { return }
+        let shouldCopy = outputMode == .clipboard
         isTranscribing = true
-        defer { isTranscribing = false }
+        synchronizeCursorOverlay()
+        defer {
+            isTranscribing = false
+            synchronizeCursorOverlay()
+        }
         if let response = await sendOperation(.transcribeRecording) {
             updateState(from: response)
             hasPendingRecording = false
             recordedSamples = 0
+            if shouldCopy, let text = response.transcription ?? response.text,
+               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if copyTranscription(text) {
+                    showModelConfirmation("Transcription copied")
+                } else {
+                    operationError = "Transcription saved in History, but it could not be copied."
+                }
+            }
             await loadHistory()
         }
         // A failed transcription keeps the stopped recording available to retry.
@@ -180,7 +299,10 @@ class AppState: ObservableObject {
     func discardRecording() async {
         guard hasPendingRecording, !isChangingRecording, !transcriptionIsBusy else { return }
         isChangingRecording = true
-        defer { isChangingRecording = false }
+        defer {
+            isChangingRecording = false
+            synchronizeCursorOverlay()
+        }
         if let response = await sendOperation(.discardRecording) {
             updateState(from: response)
             hasPendingRecording = false
@@ -324,6 +446,157 @@ class AppState: ObservableObject {
         }
     }
 
+    // Cloud settings are read from the daemon rather than cached locally: the
+    // daemon owns them, and a second copy would drift the moment the config file
+    // is edited by hand or from the CLI.
+    func loadCloudSettings() async {
+        do {
+            let response = try await client.send(.getCloud)
+            guard response.ok else { return }
+            if let settings = response.cloud { cloudSettings = settings }
+            if let configured = response.cloud_configured { cloudConfigured = configured }
+        } catch {
+            connectionError = error.localizedDescription
+        }
+    }
+
+    /// The two-way switch between local transcription and a cloud provider. Both
+    /// entry points — the settings window and the menu bar popover — go through
+    /// here, so the two can never disagree about which engine is in use.
+    func setCloudTranscriptionEnabled(_ enabled: Bool) async {
+        let current = cloudSettings?.enabled ?? cloudConfigured ?? false
+        guard enabled != current, !isSavingCloud else { return }
+        await updateCloud(enabled: enabled)
+    }
+
+    /// Apply a partial change to the cloud settings. Every argument is optional
+    /// so a single control cannot reset the others back to their defaults. The
+    /// response carries what the daemon actually stored, so a refused change
+    /// leaves the tab showing the real settings rather than the intended ones.
+    func updateCloud(enabled: Bool? = nil, provider: String? = nil, baseURL: String? = nil,
+                     apiKey: String? = nil, model: String? = nil, longModel: String? = nil,
+                     longRecordingSeconds: Int? = nil, prompt: String? = nil) async {
+        guard !isSavingCloud else { return }
+        isSavingCloud = true
+        defer { isSavingCloud = false }
+        guard let response = await sendOperation(.setCloud(enabled: enabled, provider: provider,
+                                                           baseURL: baseURL, apiKey: apiKey,
+                                                           model: model, longModel: longModel,
+                                                           longRecordingSeconds: longRecordingSeconds,
+                                                           prompt: prompt)) else {
+            _ = await refreshStatus()
+            return
+        }
+        if let settings = response.cloud { cloudSettings = settings }
+        if let configured = response.cloud_configured { cloudConfigured = configured }
+        // Whether dictation can transcribe at all may have just changed.
+        _ = await refreshStatus()
+    }
+
+    func clearCloudAPIKey() async {
+        guard !isSavingCloud else { return }
+        isSavingCloud = true
+        defer { isSavingCloud = false }
+        guard let response = await sendOperation(.clearCloudAPIKey) else {
+            _ = await refreshStatus()
+            return
+        }
+        if let settings = response.cloud { cloudSettings = settings }
+        if let configured = response.cloud_configured { cloudConfigured = configured }
+        cloudTestResult = nil
+        cloudTestSucceeded = nil
+        _ = await refreshStatus()
+    }
+
+    /// Ask the daemon to send a fraction of a second of silence to the provider.
+    /// It returns no transcription, but it exercises the URL, the key, the model
+    /// name, and the whole upload path, which is what has to work before a real
+    /// recording can be trusted to the same endpoint.
+    func testCloudConnection() async {
+        guard !isTestingCloud, !isSavingCloud else { return }
+        isTestingCloud = true
+        cloudTestResult = nil
+        cloudTestSucceeded = nil
+        defer { isTestingCloud = false }
+
+        guard let response = await sendOperation(.testCloud) else {
+            cloudTestSucceeded = false
+            cloudTestResult = operationError ?? "The provider could not be reached"
+            return
+        }
+        if let settings = response.cloud { cloudSettings = settings }
+        if let configured = response.cloud_configured { cloudConfigured = configured }
+        cloudTestSucceeded = true
+        cloudTestResult = response.message ?? "The provider accepted the request"
+    }
+
+    /// The output mode is read from the daemon rather than cached, for the same
+    /// reason the cloud settings are: the daemon owns it, and a second copy would
+    /// drift the moment the config file is edited by hand or from the CLI.
+    func loadOutputMode() async {
+        let revision = stateRevision
+        do {
+            let response = try await client.send(.getOutputMode)
+            guard response.ok, revision == stateRevision else { return }
+            if let settings = response.output_mode { outputModeSettings = settings }
+            if let injection = response.injection { updateInjectionStatus(injection) }
+        } catch {
+            connectionError = error.localizedDescription
+        }
+    }
+
+    /// Switch between pasting the finished text and typing it as it arrives. The
+    /// response carries the mode the daemon actually stored, so a change it
+    /// refuses — a stream already running, or no Accessibility permission — leaves
+    /// the control showing the mode that is really in effect.
+    func setOutputMode(_ mode: OutputMode) async {
+        guard mode != outputMode, !isChangingOutputMode else { return }
+        // The daemon checks access on this request. A cached denial must not
+        // trap the user after they grant permission in System Settings.
+        isChangingOutputMode = true
+        defer { isChangingOutputMode = false }
+        guard let response = await sendOperation(.setOutputMode(mode: mode.rawValue)) else {
+            await loadOutputMode()
+            return
+        }
+        if let settings = response.output_mode { outputModeSettings = settings }
+        if let injection = response.injection { injectionStatus = injection }
+    }
+
+    /// Raise the macOS Accessibility prompt. The daemon does the typing, so the
+    /// grant has to name the daemon, not this app. macOS returns immediately;
+    /// subsequent polls observe the user's decision in System Settings.
+    func requestInputInjection() async {
+        await loadOutputMode()
+        guard injectionStatus?.available != true else { return }
+        guard let response = await sendOperation(.requestInputInjection) else { return }
+        if let injection = response.injection { injectionStatus = injection }
+        await loadOutputMode()
+    }
+
+    func setEngine(_ engine: String) async {
+        guard engine != transcriptionEngine, !isChangingEngine, !isDownloadingVoz,
+              !isRecording, !transcriptionIsBusy else { return }
+        isChangingEngine = true
+        defer { isChangingEngine = false }
+        if let response = await sendOperation(.setEngine(engine: engine)) {
+            if let engine = response.engine { transcriptionEngine = engine }
+            if let voz = response.voz { vozStatus = voz }
+        }
+        _ = await refreshStatus()
+    }
+
+    func downloadVoz() async {
+        guard !isDownloadingVoz, !isRecording, !transcriptionIsBusy else { return }
+        isDownloadingVoz = true
+        defer { isDownloadingVoz = false }
+        if let response = await sendOperation(.vozDownload) {
+            if let voz = response.voz { vozStatus = voz }
+            showModelConfirmation("Voz model downloaded")
+        }
+        _ = await refreshStatus()
+    }
+
     func setRetention(mode: String? = nil, days: Int? = nil, count: Int? = nil,
                       retainAudio: Bool? = nil) async {
         if await sendOperation(.setRetention(mode: mode, days: days, count: count,
@@ -387,11 +660,13 @@ class AppState: ObservableObject {
 
     private func sendOperation(_ command: DaemonCommand) async -> IPCResponse? {
         operationError = nil
+        operationErrorCode = nil
         stateRevision += 1
         defer { stateRevision += 1 }
         do {
             let response = try await client.send(command)
             guard response.ok else {
+                operationErrorCode = response.error
                 operationError = response.message ?? response.error ?? "The operation failed."
                 return nil
             }
@@ -407,21 +682,28 @@ class AppState: ObservableObject {
         do {
             let response = try await client.send(.status)
             guard response.ok else {
-                connectionError = response.message ?? response.error ?? "Could not read daemon status."
+                if revision == stateRevision {
+                    connectionError = response.message ?? response.error ?? "Could not read daemon status."
+                    daemonState = .error
+                    synchronizeCursorOverlay()
+                }
                 return false
             }
-            connectionError = nil
             // Ignore a snapshot requested before another operation completed.
             if revision == stateRevision { updateState(from: response) }
             return true
         } catch {
-            connectionError = error.localizedDescription
-            if revision == stateRevision { daemonState = .error }
+            if revision == stateRevision {
+                connectionError = error.localizedDescription
+                daemonState = .error
+                synchronizeCursorOverlay()
+            }
             return false
         }
     }
 
     private func updateState(from response: IPCResponse) {
+        connectionError = nil
         if let state = response.state { daemonState = DaemonState(rawValue: state) ?? .error }
         if let model = response.model { loadedModel = model }
         // A daemon from before the selection existed reports only the loaded
@@ -436,21 +718,79 @@ class AppState: ObservableObject {
         if let recording = response.recording { isRecording = recording }
         if let pending = response.pending_recording { hasPendingRecording = pending }
         if let samples = response.recorded_samples { recordedSamples = samples }
+        if let configured = response.cloud_configured { cloudConfigured = configured }
+        if let settings = response.output_mode { outputModeSettings = settings }
+        if let injection = response.injection {
+            updateInjectionStatus(injection)
+        } else if let available = response.injection_available,
+                  available != injectionStatus?.available {
+            updateInjectionStatus(InjectionStatus(available: available, reason: nil))
+        }
+        if let engine = response.local_engine ?? response.engine,
+           engine == "whisper" || engine == "voz" {
+            transcriptionEngine = engine
+        }
+        if let voz = response.voz { vozStatus = voz }
+        synchronizeCursorOverlay()
+    }
+
+    private func updateInjectionStatus(_ status: InjectionStatus) {
+        injectionStatus = status
+        if status.available && operationErrorCode == "input_injection_unavailable" {
+            operationError = nil
+            operationErrorCode = nil
+        }
+    }
+
+    // Both menu actions and CLI/shortcut activity flow through the daemon's
+    // status. A local transcription request also covers its cold model load.
+    private func synchronizeCursorOverlay() {
+        if connectionError != nil || daemonState == .error || daemonState == .stopped {
+            cursorOverlayManager.hideOverlay()
+            AnimatedMenuBarIcon.shared.setMode(.idle)
+        } else if isTranscribing || daemonState == .transcribing || modelState == .inference {
+            cursorOverlayManager.showTranscribingOverlay()
+            AnimatedMenuBarIcon.shared.setMode(.transcribing)
+        } else if isRecording {
+            cursorOverlayManager.showRecordingOverlay()
+            AnimatedMenuBarIcon.shared.setMode(.recording)
+        } else if !isChangingRecording {
+            // Keep the recording overlay while stopCapture decides whether to
+            // continue straight into transcription.
+            cursorOverlayManager.hideOverlay()
+            AnimatedMenuBarIcon.shared.setMode(.idle)
+        }
     }
 
     // The cache only exists so the popover can paint the right model on the
     // first frame. The daemon's copy wins as soon as it answers.
     private func cacheSelectedModel(_ name: String) {
+        guard selectedModel != name else { return }
         selectedModel = name
-        UserDefaults.standard.set(name, forKey: Self.selectedModelCacheKey)
+        preferences.set(name, forKey: Self.selectedModelCacheKey)
     }
 
     private func startStatusPolling() {
         statusTask = Task { [weak self] in
             while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 200_000_000) }
+                catch { return }
+                guard let self else { return }
+                _ = await self.refreshStatus()
+            }
+        }
+        // History and model inventory are much larger than status. Keep their
+        // existing refresh cadence while checking activity promptly enough for
+        // the overlay to follow recordings started outside the menu bar app.
+        detailsTask = Task { [weak self] in
+            while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 2_500_000_000) }
                 catch { return }
-                await self?.connect()
+                guard let self else { return }
+                await self.loadModels()
+                await self.loadHistory()
+                await self.loadOutputMode()
+                self.cursorOverlayManager.refreshAccessibility()
             }
         }
     }
@@ -465,15 +805,21 @@ class AppState: ObservableObject {
         }
     }
 
-    private func loadModels() async {
+    func loadModels() async {
+        guard !isRefreshingModels else { return }
+        isRefreshingModels = true
+        defer { isRefreshingModels = false }
         do {
             let response = try await client.send(.listModels)
-            if response.ok {
-                if let models = response.models { availableModels = models }
-                modelStorage = response.storage
+            guard response.ok, let models = response.models else {
+                modelInventoryError = response.message ?? response.error ?? "The daemon did not return a model list."
+                return
             }
+            availableModels = models
+            modelStorage = response.storage
+            modelInventoryError = nil
         } catch {
-            connectionError = error.localizedDescription
+            modelInventoryError = "Could not refresh models: \(error.localizedDescription)"
         }
     }
 
@@ -490,7 +836,9 @@ class AppState: ObservableObject {
 
     deinit {
         statusTask?.cancel()
+        detailsTask?.cancel()
         confirmationTask?.cancel()
         modelLoadTask?.cancel()
+        cursorOverlayManager.stopMonitoring()
     }
 }

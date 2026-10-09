@@ -6,9 +6,9 @@ All messages are JSON Lines (one JSON object per line) over a Unix domain socket
 
 ## Socket Location
 
-Default: `/tmp/saxdictationd.sock`
+Default: `/tmp/saxon-UID-release/daemon.sock`; development uses `/tmp/saxon-UID-dev/daemon.sock` (`UID` is the numeric user ID). The parent directory is private (0700), and the daemon owns a lock that prevents another instance from stealing its socket.
 
-Configurable via `daemon.socket_path` in the config file.
+Configurable via `daemon.socket_path` in the config file. Clients accept `SAXDICTATIOND_SOCKET` for isolated testing. The installer writes the selected profile’s endpoint.
 
 ## Request Format
 
@@ -46,7 +46,7 @@ Error:
 ## Commands
 
 ### status
-Get current daemon status.
+Get current daemon status. `protocol_version` is `1`, `pid` identifies the responding process, `microphone_authorization` is `authorized`, `denied`, `restricted` or `not_determined` (queried silently through AVFoundation), and `downloading_voz` reports an active helper download. Lifecycle scripts refuse replacement while recording, pending audio, loading, transcription or a Voz download is active.
 
 **Request:**
 ```json
@@ -63,7 +63,8 @@ Get current daemon status.
   "selected_model": "whisper-large-v3",
   "model_path": "/path/to/model.bin",
   "warm": true,
-  "recording": false
+  "recording": false,
+  "cloud_configured": false
 }
 ```
 
@@ -75,6 +76,54 @@ survives a restart and an unload, while `model` changes as models come and go.
 `model_state` is `unloaded`, `loading`, `loaded`, `idle`, `inference`, or
 `unloading`. `idle` means loaded and held warm. `state` is the coarse activity
 shown in the menu bar.
+
+`cloud_configured` is `true` when cloud transcription is on, a key is saved, and
+the endpoint resolves. It is `true` even with no model selected or loaded, since
+a ready provider replaces the local engine for the next recording. See
+[get_cloud](#get_cloud).
+
+`output_mode` and `injection` use the same objects as `get_output_mode`, including
+the current permission verdict on every poll. Older builds emitted a string for
+`output_mode` and a boolean `injection_available`; the app accepts that format
+as well. `local_engine` reports the saved `whisper` or `voz` choice, independently
+of whether cloud transcription is currently active. `voz` reports helper and
+cached-model availability.
+
+`status` also returns a `capture_diagnostics` object for the current or most
+recent capture. Successful recording-control responses include the same object.
+Its values survive stop, transcription, and discard until the next capture
+attempt; `session_id` starts at zero and increments per attempt within a daemon
+process. This is independent of the top-level `recording` flag.
+
+| Field | Meaning |
+| --- | --- |
+| `session_id` | Capture attempt number; zero means no attempt yet. |
+| `backend` | Capture backend in use, such as `coreaudio` or `ffmpeg`. |
+| `input_device_uid` | Selected device UID at capture start; empty means system default. |
+| `health` | `idle`, `starting`, `waiting_for_audio`, `streaming`, `stalled`, `stopping`, `stopped`, or `failed`. |
+| `backend_running` | Whether the backend reports active I/O; this alone does not establish that audio is arriving. |
+| `finished` | Whether this attempt has ended and its timings are frozen, including failed attempts. |
+| `elapsed_ms` | Time since capture was requested inside the daemon; frozen when capture ends. |
+| `idle_before_start_ms` | Time since Saxon's previous capture ended; `null` when unknown, including the first attempt. Other apps may still have been using the mic. |
+| `backend_start_ms` | Time from that request until the backend's start method successfully returned. |
+| `first_audio_ms` | Time from that request until the first nonempty buffer of converted PCM reached the collector. |
+| `last_audio_age_ms` | Time since the last nonempty buffer, measured at query time or capture end. |
+| `max_audio_gap_ms` | Longest gap after audio first arrived, including the current or final gap. |
+| `received_samples` | Total input samples delivered to the collector, before optional rate correction; independent of the pending recording's sample count. |
+
+Missing milestones are JSON `null`, not zero. All durations use a monotonic
+clock and milliseconds. They exclude hotkey/IPC delivery before the daemon's
+capture request and menu-bar polling afterward. `backend_start_ms` includes
+backend setup; it is not a hardware-only wake measurement. Audio may arrive
+before the start method returns, so `first_audio_ms` can be smaller than
+`backend_start_ms`.
+
+`waiting_for_audio` means no audio has arrived yet, including while a microphone
+permission prompt is pending. `stalled` means a previously flowing stream has
+delivered no nonempty buffers for at least two seconds. Silent PCM still counts
+as flowing audio. New buffers restore `streaming`; a backend that unexpectedly
+stops reports `failed`. These diagnostics do not restart the microphone, change
+the recording state, or discard captured audio.
 
 ### start_recording
 
@@ -99,6 +148,10 @@ call, so the first dictation after a cold start works without a separate load.
 The answer comes only once the whole thing is done, which for a large model can
 take a while. When nothing is selected at all there is nothing to load, and the
 call returns `model_not_loaded` with the recording kept in memory.
+
+When [cloud transcription](#get_cloud) is ready — on, with a key and an endpoint
+— the recording is sent to the provider instead, and no local model is selected
+or loaded. The response is the same shape either way.
 
 **Request:**
 ```json
@@ -478,6 +531,205 @@ Search transcription text.
 }
 ```
 
+### get_cloud
+
+Read the saved cloud transcription settings. The API key is never returned; only
+`has_api_key` says whether one is present.
+
+**Request:**
+```json
+{"command": "get_cloud"}
+```
+
+**Response:**
+```json
+{
+  "ok": true,
+  "cloud": {
+    "enabled": true,
+    "provider": "groq",
+    "base_url": "",
+    "endpoint": "https://api.groq.com/openai/v1/audio/transcriptions",
+    "model": "whisper-large-v3-turbo",
+    "long_model": "whisper-large-v3",
+    "long_recording_seconds": 1000,
+    "prompt": "",
+    "timeout_seconds": 120,
+    "has_api_key": true
+  },
+  "cloud_configured": true
+}
+```
+
+`cloud_configured` is `true` only when cloud transcription is on, a key is saved,
+and the endpoint resolves — in other words, when the next recording will actually
+be sent to the provider. `status` reports the same flag, so a client can explain
+why dictation works with no local model loaded.
+
+### set_cloud
+
+Change any subset of the cloud settings. Only the fields present in the request
+move, so one control cannot reset another back to its default. Everything that
+changes is written to `config.json` under the `cloud` section, which is created
+if it is not already there.
+
+**Request:**
+```json
+{
+  "command": "set_cloud",
+  "params": {
+    "provider": "groq",
+    "api_key": "gsk-...",
+    "enabled": true
+  }
+}
+```
+
+**Response:**
+```json
+{"ok": true, "cloud": { }, "cloud_configured": true}
+```
+
+| Parameter | Type | Meaning |
+| --- | --- | --- |
+| `enabled` | bool | Use the provider instead of a local model for dictation |
+| `provider` | string | `groq`, `openai`, or `custom` |
+| `base_url` | string | Replaces the provider's default endpoint; empty restores it |
+| `api_key` | string | Replaces the saved key |
+| `model` | string | Model asked for on every request; cannot be empty |
+| `long_model` | string | Model used past `long_recording_seconds`; cannot be empty |
+| `long_recording_seconds` | int | Length at which `long_model` takes over, 0 to 86400 |
+| `prompt` | string | Words sent as context; empty omits the field from the request |
+
+An unknown `provider` returns `invalid_params` listing the ones that exist.
+Enabling cloud transcription without a key, or without an endpoint a custom
+provider can resolve, returns `cloud_not_configured` rather than leaving a
+setting that fails on the next recording. A `config.json` that cannot be written
+returns `config_write_failed`, and in every failure case the saved settings are
+left exactly as they were.
+
+### clear_cloud_api_key
+
+Forget the saved API key. Cloud transcription is turned off in the same step,
+because leaving it on with no key would fail every recording.
+
+**Request:**
+```json
+{"command": "clear_cloud_api_key"}
+```
+
+**Response:**
+```json
+{"ok": true, "cloud": { }, "cloud_configured": false}
+```
+
+### test_cloud
+
+Check the endpoint, the key, and the model name against the real provider by
+uploading a tenth of a second of silence. No transcription comes back, and nothing
+is stored in history.
+
+**Request:**
+```json
+{"command": "test_cloud"}
+```
+
+**Response:**
+```json
+{"ok": true, "cloud": { }, "cloud_configured": true, "message": "The provider accepted the request"}
+```
+
+A missing key or endpoint returns `cloud_not_configured` before anything is sent.
+A request that is refused or that never reaches the provider returns
+`cloud_test_failed`, with the provider's own explanation as the message where
+there is one — a bad key reads as `Invalid API Key`, not as a generic failure.
+
+### get_output_mode
+
+Read where finished text goes, and whether the daemon is allowed to type it.
+
+**Request:**
+```json
+{"command": "get_output_mode"}
+```
+
+**Response:**
+```json
+{"ok": true,
+ "output_mode": {"mode": "clipboard", "streaming": false,
+                 "stream_chunk_ms": 1000, "stream_commit_ms": 800},
+ "injection": {"available": false, "reason": "..."}}
+```
+
+`mode` is `clipboard` or `stream`. `streaming` is true only while a stream is
+actually running, so a client can tell "set to stream" from "streaming right now".
+`injection` reports Accessibility access; `reason` is present only when
+`available` is false.
+
+### set_output_mode
+
+Switch between leaving the finished text on the clipboard and typing it as it is
+recognised. Persisted to the `transcription` section of the config file.
+
+**Request:**
+```json
+{"command": "set_output_mode", "params": {"mode": "stream"}}
+```
+
+**Response:**
+```json
+{"ok": true, "output_mode": { }, "injection": { }}
+```
+
+The response carries the mode the daemon actually stored, so a client can put the
+control back where it belongs after a refusal. Three refusals are possible:
+
+- `streaming_in_progress` — the mode cannot change mid-stream.
+- `input_injection_unavailable` — `stream` needs Accessibility, which is not
+  granted. `clipboard` is always allowed.
+- `invalid_params` — `mode` is neither `clipboard` nor `stream`.
+
+### get_input_injection
+
+Read the Accessibility verdict on its own, without asking about the mode.
+
+**Request:**
+```json
+{"command": "get_input_injection"}
+```
+
+**Response:**
+```json
+{"ok": true, "injection": {"available": true}}
+```
+
+The injection object also includes optional diagnostic fields: `authorization`
+(`granted`, `denied`, `unknown`, or `unsupported`), `executable_path`,
+`accessibility_trusted`, and `event_posting_preflight`. `available` follows the
+live `IOHIDCheckAccess` event-posting verdict. The other two permission checks are
+diagnostic only because their results can remain cached in a running process.
+
+### request_input_injection
+
+Raise the macOS Accessibility prompt. Modal, so it is only ever sent from an
+explicit user action — never on connect or on a poll.
+
+**Request:**
+```json
+{"command": "request_input_injection"}
+```
+
+**Response:**
+```json
+{"ok": true, "injection": {"available": false, "reason": "..."}}
+```
+
+The answer reflects the state at the moment the command returns; the prompt does
+not wait for a decision in System Settings. The app silently refreshes permission
+through status polling and on return to Settings. Already-granted access does not
+raise another prompt. The permission belongs to `saxdictationd`, which posts the
+keyboard events; the menu-bar app's optional cursor overlay has a separate grant.
+
 ### shutdown
 
 Gracefully shut down the daemon.
@@ -511,7 +763,11 @@ Gracefully shut down the daemon.
 | `model_outside_storage` | Model path resolves outside the model directory |
 | `model_delete_failed` | Failed to delete the model file |
 | `max_models_below_installed` | Limit is lower than the models already on disk |
+| `cloud_not_configured` | Cloud transcription needs a key or a resolvable endpoint |
+| `cloud_test_failed` | The provider refused, or could not be reached |
 | `config_write_failed` | A setting could not be written to the config file, so it was not changed |
+| `input_injection_unavailable` | Typing as you go needs Accessibility access, which is not granted |
+| `streaming_in_progress` | The output mode cannot change while a stream is running |
 | `microphone_denied` | Microphone permission not granted |
 | `audio_capture_failed` | Failed to capture audio |
 | `transcription_failed` | Failed to transcribe audio |

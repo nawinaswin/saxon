@@ -54,9 +54,16 @@ bool TranscriptionStore::initialize() {
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (sqlite3_open(db_path_.c_str(), &db_) != SQLITE_OK) {
+        if (db_) sqlite3_close(db_);
         db_ = nullptr;
         return false;
     }
+    sqlite3_stmt* version_query = nullptr;
+    if (sqlite3_prepare_v2(db_, "PRAGMA user_version", -1, &version_query, nullptr) != SQLITE_OK) return false;
+    const bool readable = sqlite3_step(version_query) == SQLITE_ROW;
+    const int version = readable ? sqlite3_column_int(version_query, 0) : -1;
+    sqlite3_finalize(version_query);
+    if (version < 0 || version > 1 || !execute("BEGIN IMMEDIATE")) return false;
 
     const char* schema = R"(
         CREATE TABLE IF NOT EXISTS transcriptions (
@@ -74,11 +81,16 @@ bool TranscriptionStore::initialize() {
     )";
 
     if (!execute(schema)) {
+        execute("ROLLBACK");
         return false;
     }
 
     // Databases created before playback existed have no audio column.
-    addAudioColumn();
+    if ((!hasColumn("audio_path") && !execute("ALTER TABLE transcriptions ADD COLUMN audio_path TEXT")) ||
+        !execute("PRAGMA user_version = 1") || !execute("COMMIT")) {
+        execute("ROLLBACK");
+        return false;
+    }
     return true;
 }
 

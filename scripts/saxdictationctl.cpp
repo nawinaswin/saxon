@@ -1,6 +1,8 @@
 // saxdictationctl — C++17 client for saxdictationd's JSON Lines socket protocol.
 // Build: c++ -std=c++17 -O2 -o saxdictationctl scripts/saxdictationctl.cpp
 
+#include "../daemon/src/json_response.h"
+
 #include <cerrno>
 #include <charconv>
 #include <csignal>
@@ -17,185 +19,8 @@
 
 namespace {
 
-struct JsonValue {
-    enum Type { Other, String, Boolean } type = Other;
-    std::string text;
-    bool boolean = false;
-};
-
-// Decode top-level response fields, validating and skipping nested values.
-class JsonReader {
-public:
-    explicit JsonReader(const std::string& input) : input_(input) {}
-
-    std::map<std::string, JsonValue> object() {
-        std::map<std::string, JsonValue> fields;
-        expect('{');
-        if (!take('}')) {
-            do {
-                std::string key = string();
-                expect(':');
-                fields[key] = value(0);
-            } while (take(','));
-            expect('}');
-        }
-        whitespace();
-        if (pos_ != input_.size()) invalid();
-        return fields;
-    }
-
-private:
-    const std::string& input_;
-    size_t pos_ = 0;
-
-    [[noreturn]] static void invalid() {
-        throw std::runtime_error("invalid JSON response from daemon");
-    }
-
-    void whitespace() {
-        while (pos_ < input_.size() &&
-               (input_[pos_] == ' ' || input_[pos_] == '\t' ||
-                input_[pos_] == '\r' || input_[pos_] == '\n')) ++pos_;
-    }
-
-    bool take(char c) {
-        whitespace();
-        if (pos_ < input_.size() && input_[pos_] == c) {
-            ++pos_;
-            return true;
-        }
-        return false;
-    }
-
-    void expect(char c) {
-        if (!take(c)) invalid();
-    }
-
-    unsigned hex4() {
-        unsigned result = 0;
-        for (int i = 0; i < 4; ++i) {
-            if (pos_ == input_.size()) invalid();
-            char c = input_[pos_++];
-            unsigned digit;
-            if (c >= '0' && c <= '9') digit = c - '0';
-            else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
-            else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
-            else invalid();
-            result = result * 16 + digit;
-        }
-        return result;
-    }
-
-    static void appendUtf8(std::string& output, unsigned cp) {
-        if (cp <= 0x7f) output += static_cast<char>(cp);
-        else if (cp <= 0x7ff) {
-            output += static_cast<char>(0xc0 | (cp >> 6));
-            output += static_cast<char>(0x80 | (cp & 0x3f));
-        } else if (cp <= 0xffff) {
-            output += static_cast<char>(0xe0 | (cp >> 12));
-            output += static_cast<char>(0x80 | ((cp >> 6) & 0x3f));
-            output += static_cast<char>(0x80 | (cp & 0x3f));
-        } else {
-            output += static_cast<char>(0xf0 | (cp >> 18));
-            output += static_cast<char>(0x80 | ((cp >> 12) & 0x3f));
-            output += static_cast<char>(0x80 | ((cp >> 6) & 0x3f));
-            output += static_cast<char>(0x80 | (cp & 0x3f));
-        }
-    }
-
-    std::string string() {
-        expect('"');
-        std::string result;
-        while (pos_ < input_.size()) {
-            unsigned char c = input_[pos_++];
-            if (c == '"') return result;
-            if (c < 0x20) invalid();
-            if (c != '\\') {
-                result += static_cast<char>(c);
-                continue;
-            }
-            if (pos_ == input_.size()) invalid();
-            switch (input_[pos_++]) {
-                case '"': result += '"'; break;
-                case '\\': result += '\\'; break;
-                case '/': result += '/'; break;
-                case 'b': result += '\b'; break;
-                case 'f': result += '\f'; break;
-                case 'n': result += '\n'; break;
-                case 'r': result += '\r'; break;
-                case 't': result += '\t'; break;
-                case 'u': {
-                    unsigned cp = hex4();
-                    if (cp >= 0xd800 && cp <= 0xdbff) {
-                        if (input_.compare(pos_, 2, "\\u") != 0) invalid();
-                        pos_ += 2;
-                        unsigned low = hex4();
-                        if (low < 0xdc00 || low > 0xdfff) invalid();
-                        cp = 0x10000 + ((cp - 0xd800) << 10) + low - 0xdc00;
-                    } else if (cp >= 0xdc00 && cp <= 0xdfff) invalid();
-                    appendUtf8(result, cp);
-                    break;
-                }
-                default: invalid();
-            }
-        }
-        invalid();
-    }
-
-    bool digit() const {
-        return pos_ < input_.size() && input_[pos_] >= '0' && input_[pos_] <= '9';
-    }
-
-    void digits() {
-        if (!digit()) invalid();
-        while (digit()) ++pos_;
-    }
-
-    JsonValue value(unsigned depth) {
-        if (depth > 128) invalid();
-        whitespace();
-        if (pos_ == input_.size()) invalid();
-        if (input_[pos_] == '"') return {JsonValue::String, string(), false};
-        if (take('{')) {
-            if (!take('}')) {
-                do {
-                    string();
-                    expect(':');
-                    value(depth + 1);
-                } while (take(','));
-                expect('}');
-            }
-        } else if (take('[')) {
-            if (!take(']')) {
-                do { value(depth + 1); } while (take(','));
-                expect(']');
-            }
-        } else if (input_.compare(pos_, 4, "true") == 0) {
-            pos_ += 4;
-            return {JsonValue::Boolean, {}, true};
-        } else if (input_.compare(pos_, 5, "false") == 0) {
-            pos_ += 5;
-            return {JsonValue::Boolean, {}, false};
-        } else if (input_.compare(pos_, 4, "null") == 0) {
-            pos_ += 4;
-        } else {
-            // JSON numbers: optional sign, integer, fraction, exponent.
-            if (input_[pos_] == '-') ++pos_;
-            if (pos_ < input_.size() && input_[pos_] == '0') ++pos_;
-            else digits();
-            if (pos_ < input_.size() && input_[pos_] == '.') {
-                ++pos_;
-                digits();
-            }
-            if (pos_ < input_.size() && (input_[pos_] == 'e' || input_[pos_] == 'E')) {
-                ++pos_;
-                if (pos_ < input_.size() && (input_[pos_] == '+' || input_[pos_] == '-')) ++pos_;
-                digits();
-            }
-        }
-        return {};
-    }
-};
+using saxon::JsonReader;
+using saxon::JsonValue;
 
 std::string json_string(const std::string& input) {
     static const char hex[] = "0123456789abcdef";
@@ -219,6 +44,11 @@ std::string extract_text(const std::map<std::string, JsonValue>& fields) {
         if (it != fields.end() && it->second.type == JsonValue::String) return it->second.text;
     }
     return {};
+}
+
+bool already_typed(const std::map<std::string, JsonValue>& fields) {
+    const auto delivery = fields.find("delivery");
+    return delivery != fields.end() && delivery->second.type == JsonValue::String && delivery->second.text == "typed";
 }
 
 void write_all(int fd, const std::string& data) {
@@ -255,7 +85,11 @@ std::string send_command(const std::string& request) {
     // DICTATIOND_SOCKET is the pre-rename name. Honouring it costs nothing and
     // keeps a stale shell profile from silently failing against the new socket.
     if (!configured || !*configured) configured = std::getenv("DICTATIOND_SOCKET");
-    std::string path = configured && *configured ? configured : "/tmp/saxdictationd.sock";
+#ifndef SAXON_PROFILE_NAME
+#define SAXON_PROFILE_NAME "release"
+#endif
+    std::string path = configured && *configured ? configured :
+        "/tmp/saxon-" + std::to_string(getuid()) + "-" + SAXON_PROFILE_NAME + "/daemon.sock";
     sockaddr_un addr{};
     if (path.size() >= sizeof(addr.sun_path)) throw std::runtime_error("socket path is too long");
     addr.sun_family = AF_UNIX;
@@ -326,6 +160,7 @@ Command make_command(int argc, char* argv[]) {
     else if (action == "transcribe-recording") command = "transcribe_recording";
     else if (action == "discard-recording") command = "discard_recording";
     else if (action == "status" || action == "shutdown") command = action;
+    else if (action == "permissions") command = "get_input_injection";
     else if (action == "unload-model") command = "unload_model";
     else if (action == "list-models") command = "list_models";
     else if (action == "load-model" || action == "delete-model" || action == "search-history") {
@@ -412,6 +247,101 @@ Command make_command(int argc, char* argv[]) {
         command = "set_warm_mode";
         params = std::string("{\"enabled\":") + (std::string(argv[2]) == "on" ? "true}" : "false}");
         expected_argc = 3;
+    } else if (action == "engine") {
+        // engine, or engine <whisper|voz> to choose the local engine.
+        if (argc == 2) {
+            command = "get_engine";
+        } else if (argc == 3) {
+            std::string engine = argv[2];
+            if (engine != "whisper" && engine != "voz") {
+                throw std::runtime_error("engine must be whisper or voz");
+            }
+            command = "set_engine";
+            params = "{\"engine\":" + json_string(engine) + "}";
+            expected_argc = 3;
+        } else {
+            throw std::runtime_error("usage: engine <whisper|voz>");
+        }
+    } else if (action == "voz-status") {
+        command = "voz_status";
+    } else if (action == "voz-download") {
+        command = "voz_download";
+    } else if (action == "cloud") {
+        // cloud <status|enable|disable|test|clear-key|provider|key|model|prompt>
+        if (argc < 3) {
+            throw std::runtime_error(
+                "usage: cloud <status|enable|disable|test|clear-key|provider|key|model|prompt>");
+        }
+        std::string subcommand = argv[2];
+        if (subcommand == "status") {
+            command = "get_cloud";
+            expected_argc = 3;
+        } else if (subcommand == "enable" || subcommand == "disable") {
+            command = "set_cloud";
+            params = std::string("{\"enabled\":") + (subcommand == "enable" ? "true}" : "false}");
+            expected_argc = 3;
+        } else if (subcommand == "clear-key") {
+            command = "clear_cloud_api_key";
+            expected_argc = 3;
+        } else if (subcommand == "test") {
+            command = "test_cloud";
+            expected_argc = 3;
+        } else if (subcommand == "provider") {
+            // cloud provider <id> [base-url]
+            if (argc < 4 || argc > 5) {
+                throw std::runtime_error("usage: cloud provider <groq|openai|custom> [base-url]");
+            }
+            command = "set_cloud";
+            params = "{\"provider\":" + json_string(argv[3]);
+            if (argc == 5) {
+                params += ",\"base_url\":" + json_string(argv[4]);
+            }
+            params += "}";
+            expected_argc = argc;
+        } else if (subcommand == "key") {
+            if (argc != 4) throw std::runtime_error("usage: cloud key <api-key>");
+            std::string key = argv[3];
+            // The key is on the command line, so it is erased from this process's
+            // argument vector as soon as it has been copied out. That is not a
+            // defence on its own, but it keeps it out of anything that dumps the
+            // argument list later in this process's life.
+            argv[3][0] = '\0';
+            command = "set_cloud";
+            params = "{\"api_key\":" + json_string(key) + "}";
+            expected_argc = 4;
+        } else if (subcommand == "model") {
+            // cloud model <short> [long] [threshold-seconds]
+            if (argc < 4 || argc > 6) {
+                throw std::runtime_error(
+                    "usage: cloud model <name> [long-model-name] [threshold-seconds]");
+            }
+            command = "set_cloud";
+            params = "{\"model\":" + json_string(argv[3]);
+            if (argc >= 5) {
+                params += ",\"long_model\":" + json_string(argv[4]);
+            }
+            if (argc == 6) {
+                std::string raw = argv[5];
+                int seconds = 0;
+                auto parsed = std::from_chars(raw.data(), raw.data() + raw.size(), seconds);
+                if (parsed.ec != std::errc() || parsed.ptr != raw.data() + raw.size() ||
+                    seconds < 0 || seconds > 86400) {
+                    throw std::runtime_error("the long-recording threshold must be 0 to 86400 seconds");
+                }
+                params += ",\"long_recording_seconds\":" + std::to_string(seconds);
+            }
+            params += "}";
+            expected_argc = argc;
+        } else if (subcommand == "prompt") {
+            // cloud prompt <text>, where "-" clears it.
+            if (argc != 4) throw std::runtime_error("usage: cloud prompt <text> (or - to clear)");
+            command = "set_cloud";
+            std::string text = std::string(argv[3]) == "-" ? "" : argv[3];
+            params = "{\"prompt\":" + json_string(text) + "}";
+            expected_argc = 4;
+        } else {
+            throw std::runtime_error("unknown cloud subcommand: " + subcommand);
+        }
     } else if (action == "history") {
         int limit = 50;
         if (argc == 3) {
@@ -440,13 +370,21 @@ void usage(const char* executable, std::ostream& out) {
         << "  transcribe-recording         Transcribe saved audio with the loaded model\n"
         << "  discard-recording            Discard saved audio\n"
         << "  status\n  load-model <name>\n  unload-model\n  warm <on|off>\n"
+        << "  permissions                  Read typing access without prompting\n"
         << "  list-models\n  max-models <1-16>\n  delete-model <name>\n"
         << "  select-model <name|none>\n"
+        << "  engine <whisper|voz>\n"
+        << "  voz-status\n  voz-download\n"
         << "  retention <days|count> [value] [keep-audio|drop-audio]\n  get-retention\n"
         << "  list-audio-devices\n  set-input-device <id|default>\n"
+        << "  cloud status|enable|disable|test|clear-key\n"
+        << "  cloud provider <groq|openai|custom> [base-url]\n"
+        << "  cloud key <api-key>\n"
+        << "  cloud model <name> [long-model-name] [threshold-seconds]\n"
+        << "  cloud prompt <text, or - to clear>\n"
         << "  get-recording <id>\n"
         << "  history [limit]\n  search-history <query>\n  shutdown\n"
-        << "Set SAXDICTATIOND_SOCKET to override /tmp/saxdictationd.sock.\n";
+        << "Set SAXDICTATIOND_SOCKET to override this profile's per-user socket.\n";
 }
 
 } // namespace
@@ -473,7 +411,7 @@ int main(int argc, char* argv[]) {
             std::cerr << response << '\n';
             return 1;
         }
-        if (command.paste) paste_text(extract_text(fields));
+        if (command.paste && !already_typed(fields)) paste_text(extract_text(fields));
         if (!command.quiet) std::cout << response << '\n';
         return 0;
     } catch (const std::exception& e) {

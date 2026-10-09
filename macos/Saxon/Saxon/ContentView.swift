@@ -12,11 +12,17 @@ struct ContentView: View {
 
             Divider()
 
+            transcriptionEngineView
+
+            outputModeView
+
+            Divider()
+
             recordingControlView
 
             if appState.hasPendingRecording {
                 pendingRecordingView
-            } else if appState.selectedModel.isEmpty {
+            } else if !appState.hasTranscriptionModel {
                 Text("No model selected. Choose one in Settings.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -31,12 +37,6 @@ struct ContentView: View {
                 recentTranscriptionsView
             }
 
-            // Deliberately no Spacer between here and the messages. A Spacer
-            // absorbs whatever height the popover window currently has, and
-            // that window does not shrink again after the pending-recording
-            // buttons have gone, so the leftover would be stranded under the
-            // list. Letting the stack hug its content is what makes the extra
-            // space disappear.
             if let confirmation = appState.modelOperationComplete {
                 Text("✓ \(confirmation)")
                     .font(.caption)
@@ -79,12 +79,92 @@ struct ContentView: View {
                 statusDot
                 Text(appState.statusLabel)
                 Text("·")
-                Text(appState.selectedModel.isEmpty ? "No model" : appState.selectedModel)
+                Text(engineDescription)
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
             .font(.caption)
             .foregroundStyle(.secondary)
+        }
+    }
+
+    // The engine that will actually transcribe, named by its model where there
+    // is one. With cloud transcription standing in there is no local model to
+    // name, so the provider is what describes the line.
+    private var engineDescription: String {
+        if appState.usesVoz { return "Voz" }
+        if !appState.selectedModel.isEmpty { return appState.selectedModel }
+        if appState.cloudTranscriptionReady, let provider = appState.cloudSettings?.providerOption.label {
+            return provider
+        }
+        return "No model"
+    }
+
+    // The same local/cloud switch the settings window offers, kept here because
+    // which engine is in use is the one setting worth changing mid-session — a
+    // provider that is failing is exactly when you want to be able to fall back
+    // without leaving the popover.
+    private var transcriptionEngineView: some View {
+        HStack(spacing: 8) {
+            Text("Transcribe")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Picker("Transcribe", selection: Binding(
+                get: { appState.cloudSettings?.enabled ?? false },
+                set: { enabled in Task { await appState.setCloudTranscriptionEnabled(enabled) } }
+            )) {
+                Text("Local").tag(false)
+                Text("Cloud").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .disabled(appState.isRecording || appState.isChangingRecording ||
+                      appState.isSavingCloud || appState.isTranscribing)
+        }
+        // Switching mid-recording would leave the recording and the engine that
+        // was chosen to transcribe it disagreeing, so it waits until the next one.
+        .help(appState.cloudTranscriptionReady
+              ? "Dictation is using the cloud provider"
+              : "Dictation is using a local model")
+    }
+
+    // Where the text lands, alongside which engine produced it: the two choices
+    // that decide what dictation actually does for you. Changing this mid-
+    // recording would leave the recording and the destination that was chosen for
+    // it disagreeing, so it waits for the next one.
+    private var outputModeView: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text("Output")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Picker("Output", selection: Binding(
+                    get: { appState.outputMode },
+                    set: { mode in Task { await appState.setOutputMode(mode) } }
+                )) {
+                    ForEach(OutputMode.allCases) { mode in
+                        Text(mode.shortLabel).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .disabled(appState.isChangingOutputMode || appState.isRecording ||
+                          appState.transcriptionIsBusy)
+            }
+            .help(appState.outputMode.explanation)
+
+            // A disabled control with no visible reason is the same as no control
+            // at all, so the missing permission is named here rather than left for
+            // the settings window to explain.
+            if !appState.canSelectStreaming {
+                Button {
+                    Task { await appState.requestInputInjection() }
+                } label: {
+                    Label("Allow typing as you go", systemImage: "lock.fill")
+                        .font(.caption)
+                }
+                .buttonStyle(.link)
+            }
         }
     }
 
@@ -124,7 +204,6 @@ struct ContentView: View {
                 Text(appState.isRecording ? "Stop Recording" : "Start Recording")
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 32)
         }
         .buttonStyle(CapsuleActionButtonStyle(isRecording: appState.isRecording))
         .disabled(appState.isChangingRecording ||
@@ -136,7 +215,7 @@ struct ContentView: View {
             Text("Recording held in memory. Restarting the daemon discards it.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            if appState.selectedModel.isEmpty && !appState.modelIsBusy {
+            if !appState.hasTranscriptionModel && !appState.modelIsBusy {
                 Text("Choose a model in Settings to transcribe.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -230,6 +309,9 @@ private struct CapsuleActionButtonStyle: ButtonStyle {
                 .fontWeight(.semibold)
                 .foregroundStyle(isRecording ? Color.red : Color.accentColor)
         }
+        // Constrain the entire style, including its flexible Capsule. A height
+        // on the label alone lets the fill absorb space left by removed rows.
+        .frame(height: 32)
         .overlay {
             Capsule()
                 .strokeBorder(Color.primary.opacity(configuration.isPressed ? 0.22 : 0.12),

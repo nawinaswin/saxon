@@ -5,8 +5,11 @@ actor DaemonClient {
 
     private let socketPath: String
 
-    init(socketPath: String = "/tmp/saxdictationd.sock") {
-        self.socketPath = socketPath
+    init(socketPath: String? = nil) {
+        let profile = Bundle.main.object(forInfoDictionaryKey: "SaxonProfile") as? String
+            ?? ((Bundle.main.bundleIdentifier ?? "").contains(".dev") ? "dev" : "release")
+        self.socketPath = socketPath ?? ProcessInfo.processInfo.environment["SAXDICTATIOND_SOCKET"]
+            ?? "/tmp/saxon-\(getuid())-\(profile)/daemon.sock"
     }
 
     func send(_ command: DaemonCommand) async throws -> IPCResponse {

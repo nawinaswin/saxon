@@ -50,6 +50,12 @@ int runFixture(const std::string& mode) {
         while (true) pause();
     }
     signal(SIGTERM, stopHandler);
+    if (mode == "fake:delayed-silence") {
+        std::this_thread::sleep_for(350ms);
+        writeBytes(STDOUT_FILENO, {0, 0});
+        while (!stop_fixture) usleep(1000);
+        return 0;
+    }
     if (mode == "fake:permission-pending") {
         while (!stop_fixture) usleep(1000);
         return 0;
@@ -102,6 +108,9 @@ int main(int argc, char** argv) {
     std::filesystem::create_symlink(std::filesystem::absolute(argv[0]), fixture);
     AudioCaptureConfig config;
     config.ffmpeg_path = fixture.string();
+    // These cases drive a stand-in for FFmpeg, so they exercise the fallback
+    // backend rather than the Core Audio one.
+    config.backend = "ffmpeg";
 
     {
         auto missing_config = config;
@@ -110,6 +119,9 @@ int main(int argc, char** argv) {
         assert(!capture.startCapture());
         assert(!capture.isCapturing());
         assert(capture.getLastError().find("Failed to start FFmpeg") != std::string::npos);
+        assert(capture.diagnostics().health == "failed");
+        assert(!capture.diagnostics().backend_start_ms);
+        assert(!capture.diagnostics().first_audio_ms);
         capture.stopCapture();
         assertNoChildren();
     }
@@ -127,7 +139,9 @@ int main(int argc, char** argv) {
         AudioCapture capture(config);
         for (int run = 0; run < 2; ++run) {
             assert(capture.startCapture());
+            const auto session_id = capture.diagnostics().session_id;
             assert(capture.startCapture());
+            assert(capture.diagnostics().session_id == session_id);
             assert(eventually([&] { return capture.getCapturedAudio().size() == 2; }));
             assert(capture.getLastError().empty());
             capture.stopCapture();
@@ -135,11 +149,32 @@ int main(int argc, char** argv) {
             assert(capture.getLastError().empty());
             assert((capture.getCapturedAudio() ==
                     std::vector<int16_t>{0x1234, static_cast<int16_t>(0xabcd), -2}));
+            const auto report = capture.diagnostics();
+            assert(report.health == "stopped" && !report.backend_running);
+            assert(report.backend == "ffmpeg" && report.received_samples == 3);
+            assert(report.backend_start_ms && report.first_audio_ms);
+            assert(*report.first_audio_ms <= report.elapsed_ms);
             assertNoChildren();
         }
         capture.clearCapturedAudio();
         assert(capture.getCapturedAudio().empty());
         capture.stopCapture();
+    }
+    {
+        config.input_device = "fake:delayed-silence";
+        AudioCapture capture(config);
+        assert(capture.startCapture());
+        assert(eventually([&] { return capture.diagnostics().first_audio_ms.has_value(); }));
+        const auto report = capture.diagnostics();
+        assert(report.health == "streaming" && report.received_samples == 1);
+        assert(*report.first_audio_ms >= 300);
+        // Zero-valued audio is still arriving audio; amplitude is never tested.
+        assert(capture.getCapturedAudio() == std::vector<int16_t>{0});
+        capture.stopCapture();
+        capture.clearCapturedAudio();
+        assert(capture.diagnostics().received_samples == 1);
+        assert(capture.diagnostics().first_audio_ms == report.first_audio_ms);
+        assertNoChildren();
     }
     {
         config.input_device = "fake:late-failure";
@@ -162,6 +197,8 @@ int main(int argc, char** argv) {
         assert(std::chrono::steady_clock::now() - started < 1s);
         assert(capture.isCapturing());
         assert(capture.getCapturedAudio().empty());
+        assert(capture.diagnostics().health == "waiting_for_audio");
+        assert(!capture.diagnostics().first_audio_ms);
         assert(capture.getLastError().empty());
         capture.stopCapture();
         assertNoChildren();

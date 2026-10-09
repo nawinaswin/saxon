@@ -7,7 +7,41 @@ struct ModelManagementView: View {
 
     var body: some View {
         Form {
-            Section("Model") {
+            Section("Local Engine") {
+                Picker("Recognizer", selection: Binding(
+                    get: { appState.transcriptionEngine },
+                    set: { engine in Task { await appState.setEngine(engine) } }
+                )) {
+                    Text("Whisper").tag("whisper")
+                    Text("Voz").tag("voz")
+                }
+                .disabled(appState.isChangingEngine || appState.isRecording ||
+                          appState.transcriptionIsBusy || appState.isDownloadingVoz)
+
+                if appState.transcriptionEngine == "voz" {
+                    if appState.vozStatus?.available != true {
+                        Text("The Voz helper is not installed. Build and install Saxon with Voz support to use it.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    } else if appState.isDownloadingVoz {
+                        ProgressView("Downloading Voz…")
+                    } else if appState.vozStatus?.downloaded == true {
+                        Label("Voz model downloaded", systemImage: "checkmark.circle")
+                    } else {
+                        Button("Download Voz Model") { Task { await appState.downloadVoz() } }
+                            .disabled(appState.isRecording || appState.transcriptionIsBusy)
+                        Text("The model downloads on first use. Download it now to prepare for offline dictation.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Section("Whisper Model") {
+                if appState.transcriptionEngine == "voz" {
+                    Text("Voz is selected for local dictation. The Whisper selection below is saved for when you switch back.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Picker("Selected", selection: Binding(
                     get: { appState.selectedModel },
                     set: { name in Task { await appState.selectModel(name) } }
@@ -74,6 +108,7 @@ struct ModelManagementView: View {
             limitsSection
         }
         .formStyle(.grouped)
+        .task { await appState.loadModels() }
     }
 
     private var storageSection: some View {
@@ -131,8 +166,16 @@ struct ModelManagementView: View {
     }
 
     private var limitsSection: some View {
-        Section("Models") {
-            if appState.availableModels.isEmpty {
+        Section("Whisper Models") {
+            if let error = appState.modelInventoryError {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                Button("Retry") { Task { await appState.loadModels() } }
+                    .disabled(appState.isRefreshingModels)
+            } else if appState.isRefreshingModels && appState.availableModels.isEmpty {
+                ProgressView("Loading models…")
+            } else if appState.availableModels.isEmpty {
                 Text("No models reported by the daemon.")
                     .font(.caption)
                     .foregroundStyle(.secondary)

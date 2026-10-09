@@ -3,7 +3,7 @@
 Standalone CLI for [Voz](https://github.com/Desert-Ant-Labs/desert-ant-core/blob/main/docs/models/voz.md),
 Desert Ant Labs' on-device speech recognition, running on **Core ML / the
 Apple Neural Engine**. This is a separate endpoint for evaluating the
-model before wiring it into the Saxon app as a transcription option.
+model, plus the `vozd` helper used by Saxon's local engine selector.
 
 ## Requirements
 
@@ -58,12 +58,25 @@ transcribed; on the Neural Engine, 10 minutes of audio runs in about
   (license.desertant.com/1.0) — free for most apps, commercial license
   at scale. Check before shipping in Saxon.
 
-## Next step (if it performs as promised)
+## Test in Saxon
 
-Add Voz as a transcription engine option in the daemon alongside
-whis.cpp (local) and the cloud providers, behind the existing engine
-switch: a `voz` engine in `engine` config, an IPC command to
-transcribe the pending recording with Voz, and an option in the app's
-model/cloud settings. The pending recording already lives in the daemon
-(`getCapturedAudio()`), so a `transcribe-samples`-style path with the
-raw PCM at `voz.sampleRate` would avoid a file round-trip.
+From the repository root, run `make all voz` and `./scripts/install.sh`, then
+relaunch Saxon. For a faster development helper build, use
+`VOZ_BUILD_CONFIGURATION=debug make voz`.
+
+Select **Models → Local Engine → Voz**. The helper uses the same cached model
+as the standalone CLI; **Download Voz Model** prepares it if necessary. Start
+with **Copy When Done**, record a short sentence, stop, and check History.
+Then enable **Type As You Go** and dictate into a blank text document. Typing
+needs Accessibility access for the installed `saxdictationd` process.
+
+`make test` includes a fake-helper test covering pipe communication, JSON
+responses, helper exit, and the final streaming audio chunk. It never injects
+real keystrokes. To check the Swift helper against an already-cached model:
+
+```bash
+python3 scripts/tests/test_voz_helper.py build/voz/vozd voz/sample-speech-10m.wav
+```
+
+This uses only the first eight seconds of the sample, without downloading,
+opening the microphone, or typing into another app.

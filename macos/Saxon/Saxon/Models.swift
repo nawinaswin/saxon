@@ -215,6 +215,204 @@ struct RetentionPolicy: Codable, Equatable {
     var limitLabel: String { isByCount ? "\(count) entries" : "\(days) days" }
 }
 
+// One entry in the provider picker. The daemon owns this list, so the labels
+// here are only the ones the picker shows; the endpoint that is actually used
+// always comes back from the daemon, which has the final say on resolution.
+struct CloudProviderOption: Identifiable, Equatable {
+    let id: String
+    let label: String
+    let defaultBaseURL: String
+
+    // "custom" has no default on purpose: the point of it is a URL typed in by
+    // hand, which also covers self-hosted gateways.
+    static let all: [CloudProviderOption] = [
+        CloudProviderOption(id: "groq", label: "Groq", defaultBaseURL: "https://api.groq.com/openai/v1"),
+        CloudProviderOption(id: "openai", label: "OpenAI", defaultBaseURL: "https://api.openai.com/v1"),
+        CloudProviderOption(id: "custom", label: "Custom", defaultBaseURL: "")
+    ]
+
+    static func option(for id: String) -> CloudProviderOption {
+        all.first { $0.id == id } ?? all[2]
+    }
+}
+
+// Cloud transcription settings as the daemon holds them. The API key is never
+// part of this: `hasAPIKey` says whether one is saved, and the key itself only
+// travels one way, from the text field to the daemon.
+struct CloudSettings: Codable, Equatable {
+    let enabled: Bool
+    let provider: String
+    let baseURL: String
+    let endpoint: String
+    let model: String
+    let longModel: String
+    let longRecordingSeconds: Int
+    let prompt: String
+    let timeoutSeconds: Int
+    let hasAPIKey: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, provider, endpoint, model, prompt
+        case baseURL = "base_url"
+        case longModel = "long_model"
+        case longRecordingSeconds = "long_recording_seconds"
+        case timeoutSeconds = "timeout_seconds"
+        case hasAPIKey = "has_api_key"
+    }
+
+    // A daemon from before cloud transcription omits the object entirely, which
+    // leaves the tab describing the defaults rather than failing to decode.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        provider = try container.decodeIfPresent(String.self, forKey: .provider) ?? "groq"
+        baseURL = try container.decodeIfPresent(String.self, forKey: .baseURL) ?? ""
+        endpoint = try container.decodeIfPresent(String.self, forKey: .endpoint) ?? ""
+        model = try container.decodeIfPresent(String.self, forKey: .model) ?? "whisper-large-v3-turbo"
+        longModel = try container.decodeIfPresent(String.self, forKey: .longModel) ?? "whisper-large-v3"
+        longRecordingSeconds = try container.decodeIfPresent(Int.self, forKey: .longRecordingSeconds) ?? 1000
+        prompt = try container.decodeIfPresent(String.self, forKey: .prompt) ?? ""
+        timeoutSeconds = try container.decodeIfPresent(Int.self, forKey: .timeoutSeconds) ?? 120
+        hasAPIKey = try container.decodeIfPresent(Bool.self, forKey: .hasAPIKey) ?? false
+    }
+
+    var providerOption: CloudProviderOption { CloudProviderOption.option(for: provider) }
+    // Whether a request can actually be made: on, with a key, and an endpoint.
+    var isUsable: Bool {
+        enabled && hasAPIKey && !endpoint.isEmpty
+    }
+    // True when cloud transcription will be used the next time you dictate.
+    var isActive: Bool { isUsable }
+}
+
+// Where finished text goes. Clipboard leaves it on the pasteboard for a manual
+// paste, which works everywhere; stream types it into whatever app is in front,
+// which is faster but needs Accessibility permission.
+enum OutputMode: String, Codable, CaseIterable, Identifiable {
+    case clipboard
+    case stream
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .clipboard: return "Copy When Done"
+        case .stream: return "Type As You Go"
+        }
+    }
+
+    // The popover is narrow, so the short labels are kept separate from the
+    // settings window's.
+    var shortLabel: String {
+        switch self {
+        case .clipboard: return "Copy"
+        case .stream: return "Type"
+        }
+    }
+
+    var explanation: String {
+        switch self {
+        case .clipboard:
+            return "Puts the finished text on the clipboard so you can paste it yourself."
+        case .stream:
+            return "Types the text into the app you are using while you talk, so you do not have to paste at the end."
+        }
+    }
+}
+
+// The Voz recognizer's state: whether the helper the daemon
+// supervises is installed, and whether its model is downloaded.
+struct VozStatus: Codable, Equatable {
+    let available: Bool
+    let downloaded: Bool
+
+    // A daemon from before Voz omits the object entirely; one that
+    // has it but predates a field reports the safe answer.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        available = try container.decodeIfPresent(Bool.self, forKey: .available) ?? false
+        downloaded = try container.decodeIfPresent(Bool.self, forKey: .downloaded) ?? false
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case available
+        case downloaded
+    }
+}
+
+// Whether the daemon is allowed to type into other applications. `reason` is only
+// present when it is not, and says what is missing.
+struct InjectionStatus: Codable, Equatable {
+    let available: Bool
+    let reason: String?
+    var authorization: String? = nil
+    var executable_path: String? = nil
+    var accessibility_trusted: Bool? = nil
+    var event_posting_preflight: Bool? = nil
+
+    var permissionApplicationURL: URL? {
+        guard let path = executable_path else { return nil }
+        // Reveal the nearest owning app bundle, so the user grants the engine's
+        // stable bundle identity rather than adding a separate helper binary.
+        if let range = path.range(of: ".app/Contents/MacOS/", options: .backwards) {
+            return URL(fileURLWithPath: String(path[..<range.lowerBound]) + ".app")
+        }
+        return URL(fileURLWithPath: path)
+    }
+
+    var explanation: String {
+        if available { return "Saxon can type into other apps." }
+        return reason ?? "Saxon is not allowed to type into other apps."
+    }
+
+    static var settingsName: String {
+        if #available(macOS 27, *) { return "Device Control and Data Access" }
+        return "Accessibility"
+    }
+}
+
+// The output mode as the daemon holds it, with the timings that decide how often
+// streamed text is committed and how much of it has to accumulate first.
+struct OutputModeSettings: Codable, Equatable {
+    let mode: String
+    let streaming: Bool
+    let streamChunkMs: Int
+    let streamCommitMs: Int
+    let injection: InjectionStatus?
+
+    enum CodingKeys: String, CodingKey {
+        case mode, streaming, injection
+        case streamChunkMs = "stream_chunk_ms"
+        case streamCommitMs = "stream_commit_ms"
+    }
+
+    // A daemon from before streaming existed reports nothing here, so the missing
+    // object has to decode to the mode it was already behaving as.
+    init(from decoder: Decoder) throws {
+        // Older status replies used a string while get_output_mode used an
+        // object. Accept both so upgrading the app before the daemon still
+        // allows status (and therefore model discovery) to complete.
+        if let mode = try? decoder.singleValueContainer().decode(String.self) {
+            self.mode = mode
+            streaming = false
+            streamChunkMs = 1000
+            streamCommitMs = 800
+            injection = nil
+            return
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        mode = try container.decodeIfPresent(String.self, forKey: .mode) ?? OutputMode.clipboard.rawValue
+        streaming = try container.decodeIfPresent(Bool.self, forKey: .streaming) ?? false
+        streamChunkMs = try container.decodeIfPresent(Int.self, forKey: .streamChunkMs) ?? 1000
+        streamCommitMs = try container.decodeIfPresent(Int.self, forKey: .streamCommitMs) ?? 800
+        injection = try container.decodeIfPresent(InjectionStatus.self, forKey: .injection)
+    }
+
+    // An unrecognised mode reads as clipboard, which is what the daemon does with
+    // one it cannot parse.
+    var outputMode: OutputMode { OutputMode(rawValue: mode) ?? .clipboard }
+}
+
 struct IPCRequest: Encodable {
     let command: String
     let id: String?
@@ -247,6 +445,9 @@ struct IPCResponse: Codable {
     let command: String?
     let id: String?
     let error: String?
+    // Carries either the reason a command failed or, for a command whose result
+    // is a report rather than a change such as testing the provider connection,
+    // a line describing what happened.
     let message: String?
 
     let state: String?
@@ -274,6 +475,23 @@ struct IPCResponse: Codable {
     let audio_devices: [AudioInputDevice]?
     // The saved microphone id, empty when the daemon follows the system default.
     let input_device: String?
+    let cloud: CloudSettings?
+    // Whether cloud transcription is on and usable, which is what decides
+    // whether a recording can be transcribed without any local model.
+    let cloud_configured: Bool?
+    // The local engine choice: "whisper" or "voz".
+    let engine: String?
+    let local_engine: String?
+    // The Voz helper and model state.
+    let voz: VozStatus?
+    // The output mode and whether streaming is running right now.
+    let output_mode: OutputModeSettings?
+    // Also sent on its own, so the permission state can be read without asking
+    // about the mode.
+    let injection: InjectionStatus?
+    // Compatibility with the scalar fields in older status replies.
+    let injection_available: Bool?
+    let streaming: Bool?
     let `data`: [String: AnyCodable]?
 }
 
@@ -358,6 +576,23 @@ enum DaemonCommand {
                       count: Int? = nil, retainAudio: Bool? = nil)
     case deleteHistory(id: Int64)
     case clearHistory
+    case getCloud
+    // Every field is optional so one control cannot reset the others to their
+    // defaults. `apiKey` is only sent when the user typed a new one.
+    case setCloud(enabled: Bool? = nil, provider: String? = nil, baseURL: String? = nil,
+                  apiKey: String? = nil, model: String? = nil, longModel: String? = nil,
+                  longRecordingSeconds: Int? = nil, prompt: String? = nil)
+    case clearCloudAPIKey
+    case testCloud
+    case getOutputMode
+    case setOutputMode(mode: String)
+    case getInputInjection
+    // Only ever sent from an explicit button: the macOS prompt it raises is modal.
+    case requestInputInjection
+    case getEngine
+    case setEngine(engine: String)
+    case getVozStatus
+    case vozDownload
     case shutdown
 
     var commandString: String {
@@ -384,6 +619,18 @@ enum DaemonCommand {
         case .setRetention: return "set_retention"
         case .deleteHistory: return "delete_history"
         case .clearHistory: return "clear_history"
+        case .getCloud: return "get_cloud"
+        case .setCloud: return "set_cloud"
+        case .clearCloudAPIKey: return "clear_cloud_api_key"
+        case .testCloud: return "test_cloud"
+        case .getOutputMode: return "get_output_mode"
+        case .setOutputMode: return "set_output_mode"
+        case .getInputInjection: return "get_input_injection"
+        case .requestInputInjection: return "request_input_injection"
+        case .getEngine: return "get_engine"
+        case .setEngine: return "set_engine"
+        case .getVozStatus: return "voz_status"
+        case .vozDownload: return "voz_download"
         case .shutdown: return "shutdown"
         }
     }
@@ -392,7 +639,10 @@ enum DaemonCommand {
         switch self {
         case .status, .startRecording, .stopRecording, .stopCapture,
              .transcribeRecording, .discardRecording, .unloadModel, .listModels,
-             .getRetention, .shutdown, .clearHistory, .listAudioDevices:
+             .getRetention, .shutdown, .clearHistory, .listAudioDevices,
+             .getCloud, .clearCloudAPIKey, .testCloud, .getOutputMode,
+             .getInputInjection, .requestInputInjection, .getEngine,
+             .getVozStatus, .vozDownload:
             return nil
         case .loadModel(let name):
             return ["name": AnyCodable(name)]
@@ -401,6 +651,10 @@ enum DaemonCommand {
             return ["name": AnyCodable(name)]
         case .setWarmMode(let enabled):
             return ["enabled": AnyCodable(enabled)]
+        case .setOutputMode(let mode):
+            return ["mode": AnyCodable(mode)]
+        case .setEngine(let engine):
+            return ["engine": AnyCodable(engine)]
         case .setMaxModels(let max):
             return ["max": AnyCodable(max)]
         case .deleteModel(let name):
@@ -422,6 +676,20 @@ enum DaemonCommand {
             if let count { params["count"] = AnyCodable(count) }
             if let retainAudio { params["retain_audio"] = AnyCodable(retainAudio) }
             return params.isEmpty ? nil : params
+        case .setCloud(let enabled, let provider, let baseURL, let apiKey,
+                       let model, let longModel, let longRecordingSeconds, let prompt):
+            var params: [String: AnyCodable] = [:]
+            if let enabled { params["enabled"] = AnyCodable(enabled) }
+            if let provider { params["provider"] = AnyCodable(provider) }
+            if let baseURL { params["base_url"] = AnyCodable(baseURL) }
+            // The key travels one way only: it is never read back out of the
+            // daemon, so it is sent only when the user typed a new one.
+            if let apiKey { params["api_key"] = AnyCodable(apiKey) }
+            if let model { params["model"] = AnyCodable(model) }
+            if let longModel { params["long_model"] = AnyCodable(longModel) }
+            if let longRecordingSeconds { params["long_recording_seconds"] = AnyCodable(longRecordingSeconds) }
+            if let prompt { params["prompt"] = AnyCodable(prompt) }
+            return params.isEmpty ? nil : params
         case .listHistory(let limit, let offset):
             return ["limit": AnyCodable(limit), "offset": AnyCodable(offset)]
         case .searchHistory(let query):
@@ -435,13 +703,22 @@ enum DaemonCommand {
 
     // Deadlines sized to the work each command actually does. Loading a model
     // maps gigabytes and transcribing runs the engine, so both get far more room
-    // than a status poll; everything else answers immediately.
+    // than a status poll; testing the provider crosses the network; everything
+    // else answers immediately.
     var timeout: TimeInterval {
         switch self {
         case .loadModel, .selectModel:
             return 120
         case .transcribeRecording, .stopRecording, .stopCapture:
             return 300
+        case .testCloud:
+            // The daemon's own cloud timeout is the real deadline; this only has
+            // to outlast it so the daemon's answer is the one that arrives.
+            return 180
+        case .vozDownload:
+            // 467 MB over a slow link; the daemon's own deadline is
+            // longer still, this only has to outlast the answer.
+            return 1800
         default:
             return 15
         }

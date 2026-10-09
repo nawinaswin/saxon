@@ -6,6 +6,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(BUILD_TESTS "Build unit tests" ON)
 option(ENABLE_WHISPER "Enable whisper.cpp integration" ON)
+set(SAXON_PROFILE "release" CACHE STRING "Runtime profile: dev or release")
+if(NOT SAXON_PROFILE MATCHES "^(dev|release)$")
+    message(FATAL_ERROR "SAXON_PROFILE must be dev or release")
+endif()
 
 find_package(Threads REQUIRED)
 find_package(SQLite3 REQUIRED)
@@ -16,26 +20,59 @@ set(DAEMON_SOURCES
     src/audio_capture.cpp
     src/audio_device.cpp
     src/audio_file.cpp
+    src/audio_resampler.cpp
+    src/coreaudio_capture.cpp
+    src/ffmpeg_capture.cpp
     src/recording_session.cpp
     src/whisper_engine.cpp
+    src/stream_transcriber.cpp
+    src/text_injector.cpp
+    src/microphone_permission.cpp
     src/model_manager.cpp
     src/transcription_store.cpp
+    src/cloud_transcriber.cpp
+    src/voz_engine.cpp
+    src/http_client.cpp
     src/config.cpp
 )
 
 add_library(saxdictationd_lib STATIC ${DAEMON_SOURCES})
 target_include_directories(saxdictationd_lib PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(saxdictationd_lib PRIVATE Threads::Threads SQLite3::SQLite3)
+target_compile_definitions(saxdictationd_lib PRIVATE SAXON_PROFILE_NAME="${SAXON_PROFILE}")
 
-# Input device enumeration reads the CoreAudio hardware list.
+# Input device enumeration reads the CoreAudio hardware list, and microphone
+# capture drives the device's own IOProc with an AudioConverter for the sample
+# rate and channel conversion Core Audio delivers natively. Cloud transcription
+# posts the recording to its provider over the system's networking stack, and
+# streaming transcription types text into the focused application with Quartz
+# keyboard events, whose Accessibility check lives in ApplicationServices.
 if(APPLE)
+    enable_language(OBJCXX)
+    target_sources(saxdictationd_lib PRIVATE src/microphone_permission.mm)
+    set_property(TARGET saxdictationd_lib PROPERTY OBJCXX_STANDARD 20)
+    find_library(AVFOUNDATION_FRAMEWORK AVFoundation REQUIRED)
+    target_link_libraries(saxdictationd_lib PRIVATE ${AVFOUNDATION_FRAMEWORK})
     find_library(COREAUDIO_FRAMEWORK CoreAudio)
     find_library(COREFOUNDATION_FRAMEWORK CoreFoundation)
-    if(COREAUDIO_FRAMEWORK AND COREFOUNDATION_FRAMEWORK)
-        target_link_libraries(saxdictationd_lib PRIVATE ${COREAUDIO_FRAMEWORK} ${COREFOUNDATION_FRAMEWORK})
+    find_library(AUDIOTOOLBOX_FRAMEWORK AudioToolbox)
+    find_library(CFNETWORK_FRAMEWORK CFNetwork)
+    find_library(APPSERVICES_FRAMEWORK ApplicationServices)
+    find_library(IOKIT_FRAMEWORK IOKit REQUIRED)
+    if(COREAUDIO_FRAMEWORK AND COREFOUNDATION_FRAMEWORK AND AUDIOTOOLBOX_FRAMEWORK)
+        target_link_libraries(saxdictationd_lib PRIVATE
+            ${COREAUDIO_FRAMEWORK} ${COREFOUNDATION_FRAMEWORK} ${AUDIOTOOLBOX_FRAMEWORK})
     else()
-        message(FATAL_ERROR "CoreAudio/CoreFoundation not found, so microphone selection cannot be built.")
+        message(FATAL_ERROR "CoreAudio/CoreFoundation/AudioToolbox not found, so microphone capture cannot be built.")
     endif()
+    if(NOT CFNETWORK_FRAMEWORK)
+        message(FATAL_ERROR "CFNetwork not found, so cloud transcription cannot be built.")
+    endif()
+    target_link_libraries(saxdictationd_lib PRIVATE ${CFNETWORK_FRAMEWORK})
+    if(NOT APPSERVICES_FRAMEWORK)
+        message(FATAL_ERROR "ApplicationServices not found, so streaming transcription cannot be built.")
+    endif()
+    target_link_libraries(saxdictationd_lib PRIVATE ${APPSERVICES_FRAMEWORK} ${IOKIT_FRAMEWORK})
 endif()
 
 if(ENABLE_WHISPER)
@@ -55,6 +92,7 @@ endif()
 add_executable(saxdictationd src/main.cpp)
 target_link_libraries(saxdictationd PRIVATE saxdictationd_lib)
 add_executable(saxdictationctl ../scripts/saxdictationctl.cpp)
+target_compile_definitions(saxdictationctl PRIVATE SAXON_PROFILE_NAME="${SAXON_PROFILE}")
 
 install(TARGETS saxdictationd DESTINATION bin)
 
@@ -65,6 +103,10 @@ if(BUILD_TESTS)
     add_executable(test_ipc tests/test_ipc.cpp)
     target_link_libraries(test_ipc PRIVATE saxdictationd_lib)
     add_test(NAME test_ipc COMMAND test_ipc)
+    add_executable(test_microphone_permission tests/test_microphone_permission.cpp)
+    target_link_libraries(test_microphone_permission PRIVATE saxdictationd_lib)
+    target_compile_options(test_microphone_permission PRIVATE -UNDEBUG)
+    add_test(NAME test_microphone_permission COMMAND test_microphone_permission)
 
     add_executable(test_model_manager tests/test_model_manager.cpp)
     target_link_libraries(test_model_manager PRIVATE saxdictationd_lib)
@@ -86,16 +128,42 @@ if(BUILD_TESTS)
     target_link_libraries(test_audio_capture PRIVATE saxdictationd_lib Threads::Threads)
     add_test(NAME test_audio_capture COMMAND test_audio_capture)
 
+    add_executable(test_audio_capture_diagnostics tests/test_audio_capture_diagnostics.cpp)
+    add_test(NAME test_audio_capture_diagnostics COMMAND test_audio_capture_diagnostics)
+
     add_executable(test_audio_device tests/test_audio_device.cpp)
-    target_link_libraries(test_audio_device PRIVATE saxdictationd_lib Threads::Threads)
+    target_link_libraries(test_audio_device PRIVATE saxdictationd_lib)
     add_test(NAME test_audio_device COMMAND test_audio_device)
+
+    add_executable(test_audio_resampler tests/test_audio_resampler.cpp)
+    target_link_libraries(test_audio_resampler PRIVATE saxdictationd_lib)
+    add_test(NAME test_audio_resampler COMMAND test_audio_resampler)
 
     add_executable(test_model_storage tests/test_model_storage.cpp)
     target_link_libraries(test_model_storage PRIVATE saxdictationd_lib Threads::Threads)
     add_test(NAME test_model_storage COMMAND test_model_storage)
 
+    add_executable(test_cloud_transcription tests/test_cloud_transcription.cpp)
+    target_link_libraries(test_cloud_transcription PRIVATE saxdictationd_lib)
+    add_test(NAME test_cloud_transcription COMMAND test_cloud_transcription)
+
+    add_executable(test_stream_transcription tests/test_stream_transcription.cpp)
+    target_link_libraries(test_stream_transcription PRIVATE saxdictationd_lib)
+    add_test(NAME test_stream_transcription COMMAND test_stream_transcription)
+
+    add_executable(test_voz_engine tests/test_voz_engine.cpp)
+    target_link_libraries(test_voz_engine PRIVATE saxdictationd_lib)
+    add_test(NAME test_voz_engine COMMAND test_voz_engine --run-tests)
+
+    if(APPLE)
+        add_executable(test_text_injector_permission tests/test_text_injector_permission.cpp src/text_injector.cpp)
+        target_link_libraries(test_text_injector_permission PRIVATE ${APPSERVICES_FRAMEWORK} ${IOKIT_FRAMEWORK})
+        target_compile_options(test_text_injector_permission PRIVATE -UNDEBUG)
+        add_test(NAME test_text_injector_permission COMMAND test_text_injector_permission)
+    endif()
+
     # These tests use assert; keep their checks active in Release builds too.
-    foreach(test_target test_ipc test_model_manager test_store test_saxdictationctl test_daemon_recording test_audio_capture test_audio_device test_model_storage)
+    foreach(test_target test_ipc test_model_manager test_store test_saxdictationctl test_daemon_recording test_audio_capture test_audio_capture_diagnostics test_audio_device test_audio_resampler test_model_storage test_cloud_transcription test_stream_transcription test_voz_engine)
         target_compile_options(${test_target} PRIVATE -UNDEBUG)
     endforeach()
 endif()

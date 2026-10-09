@@ -1,15 +1,18 @@
 {
   "daemon": {
-    "socket_path": "/tmp/saxdictationd.sock",
+    "socket_path": "",
     "log_level": "info",
-    "log_path": "~/Library/Logs/saxdictationd.log"
+    "log_path": "~/Library/Logs/Saxon/daemon.log",
+    "debug": false
   },
   "audio": {
     "sample_rate": 16000,
     "channels": 1,
     "format": "s16",
-    "ffmpeg_path": "/opt/homebrew/bin/ffmpeg",
-    "input_device": null
+    "ffmpeg_path": "ffmpeg",
+    "input_device": null,
+    "backend": "coreaudio",
+    "rate_guard": false
   },
   "whisper": {
     "model_dir": "~/Library/Application Support/Saxon/models",
@@ -53,6 +56,27 @@
     "retention_days": 30,
     "retention_count": 100,
     "retain_audio": false
+  },
+  "cloud": {
+    "enabled": false,
+    "provider": "groq",
+    "base_url": "",
+    "api_key": "",
+    "model": "whisper-large-v3-turbo",
+    "long_model": "whisper-large-v3",
+    "long_recording_seconds": 1000,
+    "prompt": "",
+    "timeout_seconds": 120
+  },
+  "transcription": {
+    "output_mode": "clipboard",
+    "stream_chunk_ms": 1000,
+    "stream_commit_ms": 800,
+    "engine": "whisper"
+  },
+  "voz": {
+    "helper_path": "",
+    "cache_root": ""
   },
   "ui": {
     "theme": "system"

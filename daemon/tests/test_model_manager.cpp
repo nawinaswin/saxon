@@ -29,6 +29,14 @@ bool WhisperEngine::isLoaded() const {
     return loaded_;
 }
 
+// Streaming is not exercised here. The stub reports no stream so the daemon takes
+// its ordinary one-shot path.
+bool WhisperEngine::startStreaming(int, const std::string&, float, int) { return false; }
+bool WhisperEngine::isStreaming() const { return false; }
+void WhisperEngine::stopStreaming() {}
+std::vector<StreamSegment> WhisperEngine::pumpStreaming(const int16_t*, size_t, bool) { return {}; }
+size_t WhisperEngine::tailPaddingSamples(int) { return 0; }
+
 struct Fixture {
     WhisperEngine engine;
     WhisperConfig config;

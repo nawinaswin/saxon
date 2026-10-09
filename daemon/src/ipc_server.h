@@ -49,6 +49,7 @@ private:
     std::vector<std::unique_ptr<ClientWorker>> clients_;
     std::atomic<bool> running_{false};
     int server_fd_ = -1;
+    int lock_fd_ = -1;
 };
 
 }

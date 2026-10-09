@@ -1,0 +1,288 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+
+		/* Begin PBXBuildFile section */
+		100001 /* Saxon.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200001 /* Saxon.swift */; };
+		100002 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200002 /* ContentView.swift */; };
+		100003 /* DaemonClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200003 /* DaemonClient.swift */; };
+		100004 /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200004 /* AppState.swift */; };
+		100005 /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200005 /* Models.swift */; };
+		100006 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200006 /* SettingsView.swift */; };
+		100007 /* ModelManagementView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200010 /* ModelManagementView.swift */; };
+		100008 /* HistoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200011 /* HistoryView.swift */; };
+		100009 /* AnimatedGIFView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200012 /* AnimatedGIFView.swift */; };
+		100010 /* CursorOverlayWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200013 /* CursorOverlayWindow.swift */; };
+		100011 /* CursorOverlayManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200014 /* CursorOverlayManager.swift */; };
+		100014 /* AnimatedMenuBarIcon.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200017 /* AnimatedMenuBarIcon.swift */; };
+		100012 /* record2.gif in Resources */ = {isa = PBXBuildFile; fileRef = 200015 /* record2.gif */; };
+		100013 /* transcribe2.gif in Resources */ = {isa = PBXBuildFile; fileRef = 200016 /* transcribe2.gif */; };
+		100015 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 200007 /* Assets.xcassets */; };
+		100016 /* CloudTranscriptionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200018 /* CloudTranscriptionView.swift */; };
+		/* End PBXBuildFile section */
+
+		/* Begin PBXFileReference section */
+		200001 /* Saxon.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Saxon.swift; sourceTree = "<group>"; };
+		200002 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		200003 /* DaemonClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DaemonClient.swift; sourceTree = "<group>"; };
+		200004 /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
+		200005 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
+		200006 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		200007 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcassets; path = Assets.xcassets; sourceTree = "<group>"; };
+		200008 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		200009 /* Saxon.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Saxon.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		200010 /* ModelManagementView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelManagementView.swift; sourceTree = "<group>"; };
+		200011 /* HistoryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoryView.swift; sourceTree = "<group>"; };
+		200012 /* AnimatedGIFView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnimatedGIFView.swift; sourceTree = "<group>"; };
+		200013 /* CursorOverlayWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CursorOverlayWindow.swift; sourceTree = "<group>"; };
+		200014 /* CursorOverlayManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CursorOverlayManager.swift; sourceTree = "<group>"; };
+		200015 /* record2.gif */ = {isa = PBXFileReference; lastKnownFileType = image.gif; path = ../../../assets/record2.gif; sourceTree = "<group>"; };
+		200016 /* transcribe2.gif */ = {isa = PBXFileReference; lastKnownFileType = image.gif; path = ../../../assets/transcribe2.gif; sourceTree = "<group>"; };
+		200017 /* AnimatedMenuBarIcon.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnimatedMenuBarIcon.swift; sourceTree = "<group>"; };
+		200018 /* CloudTranscriptionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudTranscriptionView.swift; sourceTree = "<group>"; };
+		/* End PBXFileReference section */
+
+		/* Begin PBXGroup section */
+		300001 = {
+			isa = PBXGroup;
+			children = (
+				300002,
+				200009,
+			);
+			sourceTree = "<group>";
+		};
+		300002 = {
+			isa = PBXGroup;
+			children = (
+				200001,
+				200002,
+				200003,
+				200004,
+				200005,
+				200006,
+				200010,
+				200011,
+				200012,
+				200013,
+				200014,
+				200017,
+				200018,
+				200007,
+				200008,
+				200015,
+				200016,
+			);
+			path = Saxon;
+			sourceTree = "<group>";
+		};
+		/* End PBXGroup section */
+
+		/* Begin PBXNativeTarget section */
+		300003 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 300004;
+			buildPhases = (
+				300005,
+				300006,
+				300007,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Saxon;
+			productName = Saxon;
+			productReference = 200009;
+			productType = "com.apple.product-type.application";
+		};
+		/* End PBXNativeTarget section */
+
+		/* Begin PBXProject section */
+		300008 = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1500;
+				LastUpgradeCheck = 1500;
+				TargetAttributes = {
+					300003 = {
+						CreatedOnToolsVersion = 15.0;
+					};
+				};
+			};
+			buildConfigurationList = 300009;
+			compatibilityVersion = "Xcode 14.3";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 300001;
+			productRefGroup = 300001;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				300003,
+			);
+		};
+		/* End PBXProject section */
+
+		/* Begin PBXResourcesBuildPhase section */
+		300007 = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				100012,
+				100013,
+				100015,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		/* End PBXResourcesBuildPhase section */
+
+		/* Begin PBXSourcesBuildPhase section */
+		300005 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				100001,
+				100002,
+				100003,
+				100004,
+				100005,
+				100006,
+				100007,
+				100008,
+				100009,
+				100010,
+				100011,
+				100014,
+				100016 /* CloudTranscriptionView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		/* End PBXSourcesBuildPhase section */
+
+		/* Begin PBXFrameworksBuildPhase section */
+		300006 = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		/* End PBXFrameworksBuildPhase section */
+
+		/* Begin XCBuildConfiguration section */
+		300010 /* Debug (Project) */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_WARN__DUPLICATE_MACROS = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MTL_ENABLE_DEBUG_INFO = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = macosx;
+			};
+			name = Debug;
+		};
+		300011 /* Release (Project) */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_WARN__DUPLICATE_MACROS = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				SDKROOT = macosx;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		300012 /* Debug (Target) */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				INFOPLIST_FILE = Saxon/Info.plist;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+				INFOPLIST_KEY_LSMinimumSystemVersion = 15.0;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "Copyright © 2026. All rights reserved.";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.saxon.dev;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				ENABLE_PREVIEWS = YES;
+			};
+			name = Debug;
+		};
+		300013 /* Release (Target) */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				INFOPLIST_FILE = Saxon/Info.plist;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+				INFOPLIST_KEY_LSMinimumSystemVersion = 15.0;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "Copyright © 2026. All rights reserved.";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.saxon.app;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				ENABLE_PREVIEWS = YES;
+			};
+			name = Release;
+		};
+		/* End XCBuildConfiguration section */
+
+		/* Begin XCConfigurationList section */
+		300009 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				300010,
+				300011,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		300004 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				300012,
+				300013,
+			);
+			defaultConfigurationIsVisible = 0;
+		};
+		/* End XCConfigurationList section */
+	};
+	rootObject = 300008;
+}

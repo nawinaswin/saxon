@@ -1,99 +1,168 @@
 #include "audio_capture.h"
 
-#include <chrono>
-#include <cstring>
-#include <system_error>
+#include "audio_device.h"
+#include "audio_resampler.h"
+#include "coreaudio_capture.h"
+#include "ffmpeg_capture.h"
+
+#include <cmath>
 #include <utility>
-
-#ifndef _WIN32
-#include <errno.h>
-#include <fcntl.h>
-#include <poll.h>
-#include <signal.h>
-#include <spawn.h>
-#include <sys/wait.h>
-#include <unistd.h>
-
-extern char** environ;
-#endif
 
 namespace saxon {
 
-AudioCapture::AudioCapture(const AudioCaptureConfig& config) : config_(config) {}
+namespace {
+
+// Prefetching the samples sink keeps the append off the capture thread's hot
+// path, so a slow consumer does not stall the device callback.
+constexpr size_t kSamplesReserveBytes = 1 << 20;
+
+}
+
+AudioCapture::AudioCapture(const AudioCaptureConfig& config) : config_(config) {
+    // "coreaudio" is the default, but a platform without it, or a device the
+    // audio unit refuses, falls back to FFmpeg rather than failing to record.
+    if (config_.backend != "ffmpeg") {
+        backend_ = makeCoreAudioCapture();
+        if (backend_) backend_name_ = "coreaudio";
+    }
+    if (!backend_) {
+        backend_ = makeFFmpegCapture();
+        if (backend_) backend_name_ = "ffmpeg";
+    }
+}
 
 AudioCapture::~AudioCapture() {
     stopCapture();
 }
 
 bool AudioCapture::startCapture() {
+    const auto requested_at = AudioCaptureTimeline::Clock::now();
     std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    // Reap a backend that failed on its own before starting a new session. A
+    // duplicate start on a live backend must preserve its samples and timings.
+    if (backend_ && backend_->isRunning()) return true;
+    if (backend_) backend_->stop();
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (capturing_) {
-            return true;
+        timeline_.begin(requested_at);
+        diagnostics_input_device_ = config_.input_device_uid;
+        capturing_ = false;
+        have_started_at_ = false;
+    }
+    if (!backend_) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        last_error_ = "No audio capture backend is available on this system";
+        timeline_.finish(AudioCaptureTimeline::Clock::now(), true);
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        audio_buffer_.clear();
+        audio_buffer_.reserve(kSamplesReserveBytes / sizeof(int16_t));
+        last_error_.clear();
+        report_ = AudioRateReport{};
+        report_.nominal_rate = config_.sample_rate;
+    }
+
+    CaptureSampleSink sink = [this](const int16_t* samples, size_t count) {
+        onSamples(samples, count);
+    };
+    const bool started = backend_->start(config_, sink);
+    const auto backend_started_at = AudioCaptureTimeline::Clock::now();
+    if (!started) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        last_error_ = backend_->lastError();
+        timeline_.finish(AudioCaptureTimeline::Clock::now(), true);
+        return false;
+    }
+
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        capturing_ = true;
+        started_at_ = backend_started_at;
+        timeline_.backendStarted(started_at_);
+        have_started_at_ = true;
+        // Report immediate device/permission errors without waiting indefinitely
+        // for first audio: macOS can keep the backend alive while the permission
+        // prompt is open.
+        capture_changed_.wait_for(lock, std::chrono::milliseconds(200), [this] {
+            return !capturing_ || !audio_buffer_.empty();
+        });
+        // A backend that has already stopped failed; it reports the device or
+        // permission error that stopped it.
+        if (!backend_->isRunning()) {
+            capturing_ = false;
+            last_error_ = backend_->lastError();
+            timeline_.finish(AudioCaptureTimeline::Clock::now(), true);
+            return false;
         }
     }
-    // A failed or naturally exited process still leaves a joinable reader.
-    if (read_thread_ && read_thread_->joinable()) {
-        read_thread_->join();
-    }
-    read_thread_.reset();
-
-    std::unique_lock<std::mutex> lock(mutex_);
-    audio_buffer_.clear();
-    last_error_.clear();
-    stop_requested_ = false;
-    if (!spawnFFmpeg()) {
-        return false;
-    }
-    capturing_ = true;
-    try {
-        read_thread_ = std::make_unique<std::thread>(&AudioCapture::readAudioData, this);
-    } catch (const std::system_error& error) {
-        killFFmpeg();
-        capturing_ = false;
-        last_error_ = "Failed to start audio reader: " + std::string(error.what());
-        return false;
-    }
-
-    // Report immediate device/permission errors without waiting indefinitely for
-    // first audio: macOS can keep FFmpeg alive while the permission prompt is open.
-    capture_changed_.wait_for(lock, std::chrono::milliseconds(200), [this] {
-        return !capturing_ || !audio_buffer_.empty();
-    });
-    return capturing_;
+    return true;
 }
 
 void AudioCapture::stopCapture() {
     std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    if (!backend_) return;
+    const bool failed = !backend_->isRunning() && !backend_->lastError().empty();
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        stop_requested_ = true;
+        // Backend shutdown can drain final buffers. Keep counting them without
+        // reporting an intentionally stopped device as an unexpected failure.
+        timeline_.beginStop(failed);
     }
-    if (read_thread_ && read_thread_->joinable()) {
-        read_thread_->join();
+    backend_->stop();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        timeline_.finish(AudioCaptureTimeline::Clock::now(), failed);
     }
-    read_thread_.reset();
+    applyRateGuard();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        capturing_ = false;
+        have_started_at_ = false;
+    }
+    capture_changed_.notify_all();
 }
 
 bool AudioCapture::isCapturing() const {
+    // The backend owns the truth here: it can stop on its own when the device
+    // disappears or permission is revoked mid-recording.
+    if (backend_) return backend_->isRunning();
     std::lock_guard<std::mutex> lock(mutex_);
     return capturing_;
 }
 
-void AudioCapture::setInputDevice(const std::string& input_device) {
+void AudioCapture::setInputDevice(const std::string& device_id) {
     std::lock_guard<std::mutex> lock(mutex_);
-    config_.input_device = input_device;
+    config_.input_device_uid = device_id;
+    // FFmpeg's avfoundation input takes a device name, not an id, so the name
+    // is resolved here rather than being stored as the id.
+    config_.input_device = avfoundationInputSpec(device_id);
 }
 
 std::string AudioCapture::getInputDevice() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return config_.input_device;
+    return config_.input_device_uid;
 }
 
 std::vector<int16_t> AudioCapture::getCapturedAudio() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return audio_buffer_;
+}
+
+size_t AudioCapture::waitForSampleCount(size_t minimum, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    // A capture that has stopped will never reach the count, so stopping is a
+    // reason to wake rather than something to wait out the timeout for.
+    capture_changed_.wait_for(lock, timeout, [this, minimum] {
+        return audio_buffer_.size() >= minimum || !capturing_;
+    });
+    return audio_buffer_.size();
+}
+
+size_t AudioCapture::capturedSampleCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return audio_buffer_.size();
 }
 
 void AudioCapture::clearCapturedAudio() {
@@ -103,224 +172,90 @@ void AudioCapture::clearCapturedAudio() {
 
 std::string AudioCapture::getLastError() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return last_error_;
+    if (!last_error_.empty()) return last_error_;
+    return backend_ ? backend_->lastError() : "";
 }
 
-bool AudioCapture::spawnFFmpeg() {
-#ifdef _WIN32
-    last_error_ = "Audio capture not implemented on Windows";
-    return false;
-#else
-    int output_pipe[2] = {-1, -1};
-    int error_pipe[2] = {-1, -1};
-    auto close_pipes = [&] {
-        for (int fd : {output_pipe[0], output_pipe[1], error_pipe[0], error_pipe[1]}) {
-            if (fd >= 0) close(fd);
-        }
-    };
-    if (pipe(output_pipe) != 0 || pipe(error_pipe) != 0) {
-        last_error_ = "Failed to create audio pipes: " + std::string(strerror(errno));
-        close_pipes();
-        return false;
-    }
-    for (int fd : {output_pipe[0], output_pipe[1], error_pipe[0], error_pipe[1]}) {
-        if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
-            last_error_ = "Failed to configure audio pipe: " + std::string(strerror(errno));
-            close_pipes();
-            return false;
-        }
-    }
-    for (int fd : {output_pipe[0], error_pipe[0]}) {
-        int flags = fcntl(fd, F_GETFL, 0);
-        if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-            last_error_ = "Failed to configure audio pipe: " + std::string(strerror(errno));
-            close_pipes();
-            return false;
-        }
-    }
-
-    // Keep each argument separate; paths and device names are never shell code.
-    std::vector<std::string> arguments = {
-        config_.ffmpeg_path, "-nostdin", "-hide_banner", "-loglevel", "error",
-        "-f", "avfoundation", "-i", config_.input_device.empty() ? ":0" : config_.input_device,
-        "-ar", std::to_string(config_.sample_rate), "-ac", std::to_string(config_.channels),
-        "-f", "s16le", "-"
-    };
-    std::vector<char*> argv;
-    for (auto& argument : arguments) argv.push_back(argument.data());
-    argv.push_back(nullptr);
-
-    posix_spawn_file_actions_t actions;
-    int result = posix_spawn_file_actions_init(&actions);
-    if (result != 0) {
-        last_error_ = "Failed to prepare FFmpeg: " + std::string(strerror(result));
-        close_pipes();
-        return false;
-    }
-    for (auto pair : {std::pair<int, int>{output_pipe[1], STDOUT_FILENO},
-                      std::pair<int, int>{error_pipe[1], STDERR_FILENO}}) {
-        if (result == 0) result = posix_spawn_file_actions_adddup2(&actions, pair.first, pair.second);
-    }
-    for (int fd : {output_pipe[0], output_pipe[1], error_pipe[0], error_pipe[1]}) {
-        if (result == 0) result = posix_spawn_file_actions_addclose(&actions, fd);
-    }
-    if (result == 0) {
-        result = posix_spawnp(&ffmpeg_pid_, config_.ffmpeg_path.c_str(), &actions,
-                              nullptr, argv.data(), environ);
-    }
-    posix_spawn_file_actions_destroy(&actions);
-    if (result != 0) {
-        last_error_ = "Failed to start FFmpeg: " + std::string(strerror(result));
-        ffmpeg_pid_ = -1;
-        close_pipes();
-        return false;
-    }
-    close(output_pipe[1]);
-    close(error_pipe[1]);
-    ffmpeg_stdout_ = output_pipe[0];
-    ffmpeg_stderr_ = error_pipe[0];
-    return true;
-#endif
+std::string AudioCapture::backendName() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return backend_name_;
 }
 
-void AudioCapture::killFFmpeg() {
-#ifndef _WIN32
-    if (ffmpeg_pid_ > 0) {
-        kill(ffmpeg_pid_, SIGKILL);
-        while (waitpid(ffmpeg_pid_, nullptr, 0) < 0 && errno == EINTR) {}
-        ffmpeg_pid_ = -1;
-    }
-    if (ffmpeg_stdout_ >= 0) close(ffmpeg_stdout_);
-    if (ffmpeg_stderr_ >= 0) close(ffmpeg_stderr_);
-    ffmpeg_stdout_ = -1;
-    ffmpeg_stderr_ = -1;
-#endif
+AudioRateReport AudioCapture::rateReport() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return report_;
 }
 
-void AudioCapture::readAudioData() {
-#ifndef _WIN32
-    using Clock = std::chrono::steady_clock;
-    bool output_closed = false;
-    bool error_closed = false;
-    bool child_exited = false;
-    bool terminating = false;
-    bool force_killed = false;
-    int child_status = 0;
-    int pending_byte = -1;
-    std::string stderr_text;
-    std::string read_error;
-    Clock::time_point termination_time;
-    Clock::time_point exit_time;
-    constexpr size_t MAX_STDERR_BYTES = 16384;
+AudioCaptureDiagnostics AudioCapture::diagnostics() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto report = timeline_.snapshot(AudioCaptureTimeline::Clock::now(), backend_ && backend_->isRunning());
+    report.backend = backend_name_;
+    report.input_device_uid = diagnostics_input_device_;
+    return report;
+}
 
-    while (true) {
-        bool stop_requested;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            stop_requested = stop_requested_;
-        }
-        if ((stop_requested || !read_error.empty()) && !terminating && !child_exited) {
-            kill(ffmpeg_pid_, SIGTERM);
-            termination_time = Clock::now();
-            terminating = true;
-        }
-        if (terminating && !force_killed && !child_exited &&
-            Clock::now() - termination_time >= std::chrono::seconds(1)) {
-            kill(ffmpeg_pid_, SIGKILL);
-            force_killed = true;
-        }
-
-        for (bool audio : {true, false}) {
-            bool& closed = audio ? output_closed : error_closed;
-            int fd = audio ? ffmpeg_stdout_ : ffmpeg_stderr_;
-            // Bound each pass so noisy stderr cannot starve stop/exit handling.
-            for (int chunk = 0; !closed && chunk < 64; ++chunk) {
-                uint8_t bytes[4096];
-                ssize_t count = read(fd, bytes, sizeof(bytes));
-                if (count == 0) {
-                    closed = true;
-                    break;
-                }
-                if (count < 0) {
-                    if (errno == EINTR) continue;
-                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-                    read_error = "Failed to read FFmpeg output: " + std::string(strerror(errno));
-                    closed = true;
-                    break;
-                }
-                if (!audio) {
-                    stderr_text.append(reinterpret_cast<const char*>(bytes), static_cast<size_t>(count));
-                    if (stderr_text.size() > MAX_STDERR_BYTES) {
-                        stderr_text.erase(0, stderr_text.size() - MAX_STDERR_BYTES);
-                    }
-                    continue;
-                }
-
-                std::vector<int16_t> samples;
-                samples.reserve((static_cast<size_t>(count) + 1) / 2);
-                // Pipes can split a 16-bit sample at any byte boundary.
-                for (ssize_t index = 0; index < count; ++index) {
-                    if (pending_byte < 0) {
-                        pending_byte = bytes[index];
-                    } else {
-                        uint16_t value = static_cast<uint16_t>(pending_byte | (bytes[index] << 8));
-                        samples.push_back(static_cast<int16_t>(value));
-                        pending_byte = -1;
-                    }
-                }
-                {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    audio_buffer_.insert(audio_buffer_.end(), samples.begin(), samples.end());
-                }
-                capture_changed_.notify_all();
-            }
-        }
-        if (!child_exited) {
-            pid_t result = waitpid(ffmpeg_pid_, &child_status, WNOHANG);
-            if (result == ffmpeg_pid_ || (result < 0 && errno != EINTR)) {
-                if (result < 0) read_error = "Failed to wait for FFmpeg: " + std::string(strerror(errno));
-                child_exited = true;
-                exit_time = Clock::now();
-                ffmpeg_pid_ = -1;
-            }
-        }
-        if (child_exited && ((output_closed && error_closed) ||
-                             Clock::now() - exit_time >= std::chrono::milliseconds(200))) {
-            break;
-        }
-        if (output_closed && !child_exited && !stop_requested && read_error.empty()) {
-            read_error = "FFmpeg closed the audio stream";
-        }
-        pollfd descriptors[] = {
-            {output_closed ? -1 : ffmpeg_stdout_, POLLIN, 0},
-            {error_closed ? -1 : ffmpeg_stderr_, POLLIN, 0}
-        };
-        poll(descriptors, 2, 20);
-    }
-    killFFmpeg();
-
-    while (!stderr_text.empty() && (stderr_text.back() == '\n' || stderr_text.back() == '\r')) {
-        stderr_text.pop_back();
-    }
+void AudioCapture::onSamples(const int16_t* samples, size_t count) {
+    if (count == 0) return;
+    const auto received_at = AudioCaptureTimeline::Clock::now();
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!stop_requested_ || !read_error.empty()) {
-            if (!read_error.empty()) {
-                last_error_ = read_error;
-            } else if (WIFEXITED(child_status)) {
-                last_error_ = WEXITSTATUS(child_status) == 0 ? "FFmpeg stopped unexpectedly" :
-                    "FFmpeg exited with code " + std::to_string(WEXITSTATUS(child_status));
-            } else if (WIFSIGNALED(child_status)) {
-                last_error_ = "FFmpeg terminated by signal " + std::to_string(WTERMSIG(child_status));
-            } else {
-                last_error_ = "FFmpeg stopped unexpectedly";
-            }
-            if (!stderr_text.empty()) last_error_ += ": " + stderr_text;
+        // No logging, formatting, or extra worker thread on the audio callback.
+        timeline_.received(count, received_at);
+        if (audio_buffer_.size() + count > audio_buffer_.capacity()) {
+            audio_buffer_.reserve(audio_buffer_.size() + count);
         }
-        capturing_ = false;
+        audio_buffer_.insert(audio_buffer_.end(), samples, samples + count);
     }
     capture_changed_.notify_all();
-#endif
+}
+
+void AudioCapture::applyRateGuard() {
+    std::vector<int16_t> corrected;
+    int from_rate = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        report_.nominal_rate = config_.sample_rate;
+        report_.corrected = false;
+        report_.out_of_tolerance = false;
+        if (!have_started_at_ || audio_buffer_.empty() || config_.sample_rate <= 0) return;
+
+        // Measured whether or not the guard corrects, so a deviation is visible
+        // in the log without having to enable anything.
+        double elapsed = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - started_at_).count();
+        if (elapsed <= 0.0) return;
+        report_.measured_rate = static_cast<double>(audio_buffer_.size()) / elapsed;
+        report_.ratio = report_.measured_rate / config_.sample_rate;
+        report_.out_of_tolerance = std::fabs(report_.ratio - 1.0) > kRateTolerance;
+        if (!config_.rate_guard || !report_.out_of_tolerance) return;
+
+        from_rate = static_cast<int>(std::lround(report_.measured_rate));
+        corrected = audio_buffer_;
+    }
+    if (from_rate <= 0 || from_rate == config_.sample_rate) return;
+
+    // Resample from the rate the samples truly arrived at back to the nominal
+    // rate, which restores real-time duration and pitch without the caller
+    // having to know the device was misbehaving.
+    std::string make_error;
+    auto resampler = makeAudioResampler(from_rate, config_.sample_rate, make_error);
+    if (!resampler) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        last_error_ = "Audio rate deviation could not be corrected: " + make_error;
+        return;
+    }
+    std::vector<int16_t> resampled;
+    std::string error;
+    resampled.reserve(corrected.size() + 1024);
+    if (!resampler->resample(corrected.data(), corrected.size(), resampled, error) || resampled.empty()) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        last_error_ = "Audio rate deviation could not be corrected: " + error;
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    audio_buffer_ = std::move(resampled);
+    report_.corrected = true;
 }
 
 }

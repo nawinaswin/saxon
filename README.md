@@ -1,38 +1,46 @@
 # Saxon
 
-Local-first macOS dictation using whisper.cpp, FFmpeg, a C++ daemon, and a SwiftUI menu-bar application.
+Local-first macOS dictation using whisper.cpp, Core Audio, a C++ daemon, and a SwiftUI menu-bar application.
 
 ## Overview
 
-`saxdictationd` is a local daemon that manages Whisper inference, audio capture, and transcription history. A lightweight SwiftUI menu-bar app communicates with it over a Unix domain socket. No cloud services. No network exposure.
+`saxdictationd` is a local daemon that manages Whisper inference, audio capture, and transcription history. A lightweight SwiftUI menu-bar app communicates with it over a Unix domain socket. No network services are exposed, and nothing leaves the machine unless you turn on cloud transcription, which is off by default.
 
-## Prerequisites
+## Build, develop and install
 
-- macOS 14+ (Apple Silicon preferred)
-- CMake >= 3.20
-- C++20 compiler (clang++)
-- FFmpeg
-- A locally built whisper.cpp checkout or install prefix (defaults to `~/whisper.cpp`)
-- SQLite3
-- Xcode 15+ (for the menu-bar app)
+Requirements: macOS 15+, Xcode with Swift 6.2+, CMake 3.20+, Python 3.9+, and a
+built whisper.cpp checkout (default `~/whisper.cpp`). A dependency built for a newer
+macOS raises the packaged app’s minimum OS version. FFmpeg is an optional
+capture fallback. SwiftPM fetches pinned Voz dependencies on the first build.
 
-## Quick Start
+```sh
+make -j3 all       # C++, SwiftUI, Voz, libraries and resources in one signed bundle
+make test         # Component, interoperability and isolated lifecycle tests
+make run          # Development GUI + daemon, without installation
+```
 
-```bash
-make all
-make test
-./scripts/install.sh
-~/bin/saxdictationctl load-model 'Whisper Medium'
-~/bin/saxdictationctl warm on
-~/bin/saxdictationctl status
+`PROFILE=dev` is the default, with `Saxon Dev.app`, separate preferences/data and
+a separate daemon socket. Quit `make run` before rebuilding its bundle. For your
+normal installation:
+
+```sh
+make PROFILE=release install
 open "$HOME/Applications/Saxon.app"
 ```
 
-Use `load-model tiny` if only `ggml-tiny.bin` is available. Installation reuses downloaded models from `~/whisper.cpp/models` by symlink; set `WHISPER_MODEL_DIR` to use another directory.
+Whisper and Voz are both included by `make all`; models are downloaded explicitly
+in Settings → Models or with `PROFILE=release ./scripts/download-model.sh ggml-small.bin`.
+Existing model files and settings survive reinstalls. No automatic TCC reset runs
+on build, install, uninstall or launch. Rebuilding an ad-hoc-signed engine can
+require a new permission grant; use a consistent certificate-backed identity for
+continued engine development.
 
-`make all` builds the daemon and CLI in `build/daemon` and the locally ad-hoc signed app in `build/xcode`. The app build detects Xcode or Xcode-beta without changing the global developer directory. For a different whisper.cpp location, run `./scripts/build.sh -DWHISPER_ROOT=/path/to/whisper.cpp` before `make all`.
+See [the macOS workflow](docs/installation.md) for the complete command table,
+LLDB debugging, profile paths, signing, permission repair, migrations, GUI/speech
+tests and the differences between clean, uninstall, dev reset and confirmed purge.
+The [audit results](docs/workflow-audit.md) list executed checks and remaining limitations.
 
-The menu-bar item stays deliberately shallow: live status, the record control, warm mode, and recent transcriptions. Everything else — model selection, model management, language, audio, and history — lives in the settings window, opened from the popover with the app symbol. Recent transcriptions offer a **Copy** context-menu action. The CLI's `start`/`stop` commands support hold-to-talk bindings and paste the result into the focused app. See [Installation](docs/installation.md) for permissions and paths.
+The menu-bar item stays deliberately shallow: live status, the record control, warm mode, and recent transcriptions. Everything else — model selection, model management, cloud transcription, language, audio, and history — lives in the settings window, opened from the popover with the app symbol. Recent transcriptions offer a **Copy** context-menu action. The CLI's `start`/`stop` commands support hold-to-talk bindings and paste the result into the focused app. See [Installation](docs/installation.md) for permissions and paths.
 
 Microphone capture works without a loaded model, including while a model is loading or unloading. Stopping in the app keeps the audio in memory; it transcribes immediately when a model is ready, or offers **Transcribe** and **Discard** for later. One pending recording is retained until transcription succeeds or you discard it. Pending audio is lost when the daemon exits.
 
@@ -49,7 +57,7 @@ The CLI exposes the same independent operations:
 
 `stop` and `stop-recording` retain their combined stop-and-transcribe behavior. If no model is ready, they stop the microphone, report the model error, and keep the recording for `transcribe-recording`.
 
-Most Settings fields currently save UI preferences only. Five settings reach the daemon: model selection, the maximum number of models allowed to stay on disk, the history retention policy, the microphone to record from, and warm mode. Automatic inactivity polling is not yet implemented.
+Most Settings fields currently save UI preferences only. Settings that reach the daemon: model selection, the maximum number of models allowed to stay on disk, the history retention policy, the microphone to record from, warm mode, and every cloud transcription setting. Automatic inactivity polling is not yet implemented.
 
 ## Choosing a Model
 
@@ -146,6 +154,73 @@ The same operations are available from the CLI:
 ~/bin/saxdictationctl retention days 30
 ~/bin/saxdictationctl retention count 100 keep-audio
 ~/bin/saxdictationctl history 20
+```
+
+## Cloud Transcription
+
+By default everything runs on your Mac: the daemon records the microphone and
+transcribes it with whisper.cpp, and no recording leaves the machine. The **Cloud**
+tab in the settings window can instead send the recording to a speech-to-text
+provider over HTTPS and use what comes back.
+
+**Switching between them** is a `Local` / `Cloud` control, in two places so it is
+never more than one click away:
+
+- At the top of the menu bar popover, which is where you are while dictating. A
+  provider that is failing is exactly when you want to fall back without leaving
+  the popover.
+- At the top of the **Cloud** tab, alongside a line that says which engine the
+  next recording will actually use, and why the other one is not available if it
+  is not.
+
+Both drive the same setting, so they cannot disagree. Switching is blocked while
+a recording is in progress, since that would leave the recording and the chosen
+engine disagreeing about who transcribes it.
+
+In the **Cloud** tab you set:
+
+- **Provider** — Groq, OpenAI, or Custom. All three speak the same
+  OpenAI-compatible endpoint, so they differ only in where they live.
+- **API key** — saved to the config file, which is where the daemon can read it.
+- **Base URL** — leave it empty to use the provider's default endpoint, or point
+  it at a proxy, a gateway, or a transcription server you run yourself. The URL
+  should end at the API root (`https://api.groq.com/openai/v1`); the
+  `/audio/transcriptions` path is appended for you.
+- **Model** — the model asked for, plus the one used for long recordings and the
+  length that switches between them.
+- **Prompt** — words sent as context, which helps with names and jargon.
+- **Test connection** — sends a tenth of a second of silence. It produces no
+  text, but it checks the URL, the key, and the model name against the real
+  provider, so a mistake shows up there instead of at the end of your next
+  dictation.
+
+The upload is done by the daemon over the system's networking stack. There is no
+shell script, no `curl`, and no dependency outside macOS itself, and nothing runs
+when you are not dictating.
+
+Two things worth knowing before you turn it on:
+
+- **The recording leaves your Mac**, and with it everything you say. Only turn
+  this on when that is what you want.
+- **The API key is stored as plain text** in the config file, the same as every
+  other setting. Keep that file to yourself.
+
+A ready provider replaces the local engine for dictation, so no local model has
+to be selected or loaded. Switching back to `Local` goes straight to local
+transcription, and turning the feature off altogether or removing the key stops
+the daemon from holding a key at all.
+
+The same operations are available from the CLI:
+
+```bash
+~/bin/saxdictationctl cloud status
+~/bin/saxdictationctl cloud key gsk-...
+~/bin/saxdictationctl cloud enable
+~/bin/saxdictationctl cloud test
+~/bin/saxdictationctl cloud provider custom https://my-gateway.internal/openai/v1
+~/bin/saxdictationctl cloud model whisper-large-v3-turbo whisper-large-v3 600
+~/bin/saxdictationctl cloud disable
+~/bin/saxdictationctl cloud clear-key
 ```
 
 ## Documentation

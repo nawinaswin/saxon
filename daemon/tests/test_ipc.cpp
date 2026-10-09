@@ -34,6 +34,7 @@ struct TempSocket {
 
     ~TempSocket() {
         unlink(path.c_str());
+        unlink((path + ".lock").c_str());
         rmdir(directory.c_str());
     }
 };
@@ -226,6 +227,16 @@ void test_half_closed_request_and_handler_failure() {
 int main() {
     // The server must suppress SIGPIPE per socket rather than rely on the launcher.
     signal(SIGPIPE, SIG_DFL);
+    {
+        saxon::TempSocket socket;
+        saxon::IpcServer first(socket.path), second(socket.path);
+        assert(first.start([](const std::string&) { return "first\n"; }));
+        assert(!second.start([](const std::string&) { return "second\n"; }));
+        assert(saxon::request(socket.path, "status") == "first\n");
+        first.stop();
+        assert(second.start([](const std::string&) { return "second\n"; }));
+        second.stop();
+    }
     saxon::test_concurrent_requests();
     std::cout << "  concurrent requests: PASS" << std::endl;
     saxon::test_fragmented_request_and_large_response();

@@ -1,152 +1,111 @@
 # Troubleshooting
 
-## Daemon Won't Start
+Commands below use an installed release profile. For development use
+`~/bin/saxdictationctl-dev`, the `Saxon Dev` directories, and the
+`com.saxon.dev.dictation` label. `make diagnose` defaults to development;
+use `make PROFILE=release diagnose` for your daily installation.
 
-### Check LaunchAgent Status
+## Start with the running process
 
-```bash
-launchctl list | grep saxdictationd
+```sh
+make PROFILE=release diagnose
+~/bin/saxdictationctl status
+launchctl print "gui/$(id -u)/com.saxon.dictation"
+tail -n 100 "$HOME/Library/Logs/Saxon/daemon.log"
 ```
 
-If not listed, load it:
+Check the profile, executable path, code-signing requirement and live typing
+verdict before changing privacy settings. Logs contain operational metadata;
+do not share config.json, transcripts or retained audio when reporting a bug.
+A status `pid` identifies the responding daemon. The socket is
+`/tmp/saxon-UID-release/daemon.sock`, where UID is `id -u`.
 
-```bash
-launchctl load ~/Library/LaunchAgents/com.saxon.dictation.plist
+If the installed agent is absent, run `make PROFILE=release reinstall`. It builds,
+verifies and restarts the complete bundle while preserving data. The installer
+refuses an active recording, pending audio, model load or transcription. Finish
+or discard that work first. If the daemon is unresponsive, inspect its log before
+manually stopping it: pending audio is in memory.
+
+Do not delete a live socket or kill every process with a matching name. A second
+daemon now fails without unlinking the first daemon's socket. `make uninstall`
+stops only the selected profile's known executable paths and launch agents.
+
+## Missing models or helper
+
+`make all` includes Whisper support and Voz. `make voz` alone builds only that
+component and does not assemble an app. Check the packaged helper through
+`make diagnose` and Models → Recognizer. Installation never downloads models.
+`~/bin/saxdictationctl list-models` reports Whisper inventory; Voz has a separate
+model download control. Existing symlinks are preserved; inspect a missing
+model's exact path instead of deleting the entire model directory.
+
+```sh
+PROFILE=release ./scripts/download-model.sh ggml-small.bin
+make test-speech   # Existing cached Voz model and sample audio, no microphone
 ```
 
-### Check Logs
+If a dependency is missing at build time, configure `WHISPER_ROOT` through
+`scripts/build.sh` for the same profile. Built apps contain the required
+Whisper/GGML dylibs. Swift 6.2+ is required by the pinned Voz SDK; inspect
+`xcrun swift --version` with the same `DEVELOPER_DIR` used for the build.
+
+## Microphone access or empty audio
+
+Microphone access belongs to the recording engine. Open System Settings →
+Privacy & Security → Microphone and inspect the engine/app reported by macOS.
+The purpose string describes recording only when dictation starts. An old
+ad-hoc-signed executable's checked entry may not authorize a replacement build.
+See [signing and permissions](installation.md#signing-and-permissions).
+
+Capture requires no loaded model. `start-recording` followed by `stop-capture`
+keeps pending audio for later `transcribe-recording` or `discard-recording`.
+These commands use the microphone and are manual tests, unlike `make test`.
+Errors remain visible in the app. A permission/device error or zero samples is
+not proof of a model problem.
+
+Use the default Core Audio backend. Select a physical microphone explicitly if
+the system default is a virtual device or produces silence. `list-audio-devices`
+and `set-input-device <id>` use stable device identifiers. FFmpeg is an optional
+fallback; verify its configured path and device selection separately. Start
+through `make run` or the installed GUI-session LaunchAgent for consistent
+permission attribution. Do not rely on old direct/nohup recipes.
+
+## Microphone Startup Seems Slow
+
+Capture timing is collected automatically during ordinary dictation. After a
+recording, inspect the `capture_diagnostics` object in:
 
 ```bash
-tail -f ~/Library/Logs/saxdictationd.log
+~/bin/saxdictationctl status
 ```
 
-### Common Issues
+`backend_start_ms` measures the daemon's capture request through backend startup;
+`first_audio_ms` measures that same request through the first received PCM
+buffer. Compare `first_audio_ms` across the first recording after an idle period
+and recordings made close together; `idle_before_start_ms` records how long
+Saxon was idle between attempts. A missing `first_audio_ms` is `null`, meaning audio
+has not arrived, rather than an instant start. The latest measurements remain
+available after transcription or discard until another recording starts.
 
-**Socket already in use:**
-```bash
-rm /tmp/saxdictationd.sock
-```
+The daemon also writes `[audio_capture]` JSON lines to its standard error output
+when capture health changes, including a final summary on stop. These work with
+normal logging; `--debug` is not required. The daemon checks health every 100 ms
+without creating a separate capture or keeping the mic open while idle. Logs
+contain timing, device selection, health, and sample counts, not audio or text.
 
-**Permission denied on socket:**
-```bash
-ls -la /tmp/saxdictationd.sock
-chmod 600 /tmp/saxdictationd.sock
-```
+`waiting_for_audio` is distinct from `streaming`. A stream that stops delivering
+buffers for two seconds becomes `stalled`, and becomes `streaming` if buffers
+resume. Quiet audio does not cause a stall. `last_audio_age_ms` and
+`max_audio_gap_ms` help identify a device that stopped delivering data. Detection
+does not restart capture or throw away a recording; stop normally to preserve
+the samples already collected.
 
-**Model not found:**
-Ensure model files exist at `~/Library/Application Support/Saxon/models/`. If missing, symlink from whisper.cpp:
-```bash
-ln -sf ~/whisper.cpp/models/ggml-medium.bin ~/Library/Application\ Support/Saxon/models/ggml-medium.bin
-```
+These timings exclude model loading and inference, which happen after capture.
+They also exclude menu-bar polling delay: an animation can appear later than
+the actual start of audio. Use the timings to evaluate whether keeping the
+selected microphone open between recordings would help. Microphone keep-warm
+is not enabled by these diagnostics; **Keep Model Warm** is a separate setting.
 
-## Microphone Permission Denied
-
-Microphone capture does not require a transcription model. Use `saxdictationctl start-recording` to start capture and `saxdictationctl stop-capture` to stop it without inference. Load a model and use `saxdictationctl transcribe-recording` afterward, or `saxdictationctl discard-recording` to release the audio. The app exposes the same pending-recording controls. Pending audio is held in memory and is lost when the daemon restarts.
-
-FFmpeg startup and device errors are reported by the capture component. Recording/transcription errors in the app remain visible across successful connection polls.
-
-1. Open **System Settings** → **Privacy & Security** → **Microphone**
-2. Enable access for Terminal (CLI usage) or the menu-bar app
-
-## Daemon Crashes Repeatedly
-
-Check the log for the crash reason. Common causes:
-- Missing model files
-- Corrupted Whisper model
-- FFmpeg not installed or not in PATH
-
-## Transcription is Slow
-
-- Ensure the model is loaded and warm mode is enabled.
-- Use a smaller model (Small instead of Large).
-- Check CPU usage: `ps aux | grep saxdictationd`
-- Consider enabling Core ML acceleration in whisper.cpp build.
-
-## Menu-Bar App Shows "Disconnected"
-
-The menu-bar app connects to the daemon via a Unix socket. If it shows disconnected:
-1. Verify the daemon is running: `saxdictationctl status`
-2. Check the socket path matches between daemon config and app settings
-3. Restart the daemon: `launchctl kickstart -k gui/$(id -u)/com.saxon.dictation`
-
-## Recording Captures No Audio or Very Little Audio
-
-This is the most common issue on macOS and has a specific cause.
-
-### Root Cause: avfoundation Requires GUI Session
-
-macOS's `avfoundation` audio device (used by FFmpeg for microphone capture) requires the process to be in the user's GUI session. When the daemon is started with `nohup` or runs as a detached background process, it loses this connection.
-
-**Symptom:** FFmpeg captures only 0.5-0.8 seconds of audio regardless of recording duration, or captures silence (`[BLANK_AUDIO]`).
-
-**Fix:** Start the daemon in the foreground session (not detached):
-```bash
-# Don't do this (detaches from GUI session):
-nohup ./build/daemon/saxdictationd &
-
-# Do this (keeps GUI session connection):
-./build/daemon/saxdictationd &
-```
-
-### No nohup Needed in Interactive Use
-
-Starting with `&` (without nohup) keeps the process in your terminal's process group and GUI session. The daemon will continue running after you close the terminal window (it ignores SIGHUP by default in modern shells), or you can use `disown`:
-```bash
-./build/daemon/saxdictationd & disown
-```
-
-### For Permanent Background Service (launchd)
-
-The LaunchAgent at `~/Library/LaunchAgents/com.saxon.dictation.plist` runs as a background service. If it loses GUI session access:
-1. Check that the LaunchAgent is loaded: `launchctl list | grep saxdictationd`
-2. Verify TCC microphone permission: System Settings → Privacy & Security → Microphone
-3. If the daemon needs to run detached with full audio access, consider using a helper tool or ensuring the launchd session inherits GUI access.
-
-### Testing Without a Microphone
-
-If you don't have a working microphone or want to test the full pipeline without one, use the verification script:
-```bash
-python3 build/verify-local.py
-```
-This feeds the JFK sample WAV file through the daemon's audio pipeline and verifies transcription output.
-
-## Shutdown Shows FFmpeg "Broken Pipe" Errors
-
-When the daemon shuts down, it kills the FFmpeg subprocess. FFmpeg prints stderr errors about broken pipes and muxing failures. These are expected and harmless but noisy.
-
-**Status:** Fixed in `daemon/src/audio_capture.cpp` — FFmpeg stderr is redirected to `/dev/null`.
-
-If you still see these errors after updating, they indicate FFmpeg crashed unexpectedly (not normal shutdown).
-
-## Transcription Returns `[BLANK_AUDIO]`
-
-Whisper returns `[BLANK_AUDIO]` when it detects silence in the captured audio. Causes:
-1. **No speech during recording** — Speak louder or longer.
-2. **Mic not connected** — Check `system_profiler SPAudioDataType`.
-3. **Wrong input device** — Verify with: `ffmpeg -f avfoundation -list_devices true -i "" 2>&1 | grep microphone`
-4. **Mic permission revoked** — Re-enable in System Settings → Privacy & Security → Microphone.
-
-## `[INVELDemon]` or Garbled Text in Transcription
-
-This is not a bug in the daemon — it's Whisper misinterpreting hardware sounds. Common misrecognitions:
-- Fan noise → `[whirring]`, `[humming]`
-- Keyboard clicks → `[clacking]`, `[typing]`
-- Door sounds → `[door slamming]`, `[door squeaking]`
-- Ambient static → `[static]`, `[crackling]`
-
-To reduce this: use a closer mic, speak clearly, or increase the recording threshold.
-
-## Model Loading Fails After Update
-
-If you updated whisper.cpp models, the symlinks in `~/Library/Application Support/Saxon/models/` still point to old filenames. Remove and recreate:
-```bash
-rm ~/Library/Application\ Support/Saxon/models/ggml-*.bin
-ln -sf ~/whisper.cpp/models/ggml-medium.bin ~/Library/Application\ Support/Saxon/models/ggml-medium.bin
-# Repeat for other models
-```
-
-The app now names the path it tried, so a broken symlink shows up directly in the
-Models tab as `No model file at .../ggml-medium.bin` instead of a silent spinner.
 
 ## Model Loading Appears Stuck
 
@@ -165,3 +124,63 @@ separates a slow load from a hung one:
 
 Every request carries a deadline, so a daemon that stops responding can no longer leave
 the interface waiting forever.
+
+## Typing permission after an update
+
+Saxon checks typing access silently at startup and while running. **Grant Access**
+is an explicit action in General settings; **Check Again** refreshes immediately.
+Grant the exact engine bundle reported by the running daemon; an old loose executable or the other profile is a different code identity. Use **Show Engine** to locate the owning engine app for the connected daemon. Enable it in System Settings → Privacy & Security → Device
+Control and Data Access (called Accessibility on older macOS versions).
+
+**Permission Details** shows the daemon's live event-posting authorization and
+executable path. The live check uses `IOHIDCheckAccess`, since the older
+Accessibility and event-posting preflight checks can retain stale results in a
+running process. `~/bin/saxdictationctl permissions` prints this same verdict without
+prompting. The check runs in `saxdictationd`, the process that posts keystrokes;
+granting access to `vozd` cannot grant typing access to the daemon.
+
+Development builds use ad-hoc signatures. macOS identifies code by its signing
+requirement, not just the displayed app name; an ad-hoc requirement is tied to a
+specific build ([Apple's code-signing requirements](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements)).
+After rebuilding, an old checked entry can remain visible without authorizing
+the replacement binary. **Toggling that entry may preserve its old signing
+requirement.** Remove the stale entry with **−**, use **+** to add the
+engine app shown by **Show Engine**, enable it, and choose **Check Again**.
+If necessary, use **Restart Daemon and Check** when idle. Do not reset all apps'
+permissions. Ordinary relaunches of an unchanged build do not request a new grant.
+
+For repeated development builds, set `SAXON_SIGNING_IDENTITY` to an existing
+certificate-backed signing identity for both builds (see [Installation](installation.md)).
+Changing from ad-hoc signing to that identity requires one fresh grant; later
+builds signed with the same identity can match it.
+
+## Animation preferences
+
+Settings → Appearance has independent **Show pointer animation** and **Animate
+menu bar icon** switches. Both are saved and take effect immediately. The pointer
+animation follows the mouse while recording or transcribing, sits on its right
+(left at the display edge), and requires no Accessibility permission. Turning
+off menu bar animation keeps a static status icon.
+
+The caret/text-field tracking implementation remains in `CursorOverlayManager`
+for future use; the active placement is currently `.pointer`.
+
+## Empty Models tab
+
+Refresh or reopen Models. Inventory errors appear in the tab with a Retry action;
+the last successfully read list stays visible. Earlier builds failed to decode
+the daemon's scalar `output_mode` status field and skipped model discovery even
+when `saxdictationctl list-models` reported the models correctly. Rebuild and
+install both the app and daemon to pick up the schema fix.
+
+## Voz returns only the first word
+
+Older daemon builds could read the first word's timestamp entry instead of the
+complete transcript when the helper returned word metadata before its top-level
+`text` field. The daemon now parses those fields by their JSON structure, so key
+order does not truncate the result. Rebuild and install the daemon to get this fix.
+
+With **Copy When Done**, the app copies the complete successful transcription to
+the clipboard and keeps it in History. Selecting Voz uses Voz even if a saved
+Whisper model remains visible in the Models tab; that selection is retained for
+switching back to Whisper.

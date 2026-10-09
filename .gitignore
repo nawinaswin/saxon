@@ -15,6 +15,11 @@ daemon/Testing/
 # Xcode
 DerivedData/
 *.xcodeproj/
+# Keep the app target and its resource build phase reproducible.
+!macos/Saxon/Saxon.xcodeproj/
+macos/Saxon/Saxon.xcodeproj/*
+!macos/Saxon/Saxon.xcodeproj/project.pbxproj
+!macos/Saxon/Saxon.xcodeproj/xcshareddata/
 *.xcworkspace/
 *.pbxuser
 *.mode1v3
@@ -38,6 +43,9 @@ config/local.json
 logs/*.log
 *.log
 
+# Swift Package Manager
+voz/.build/
+
 # Models (downloaded separately)
 models/*.bin
 models/*.tiktoken
@@ -46,3 +54,6 @@ models/*.tiktoken
 *.db
 *.db-shm
 *.db-wal
+.build/
+__pycache__/
+*.pyc

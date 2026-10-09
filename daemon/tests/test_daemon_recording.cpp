@@ -10,6 +10,8 @@
 #include <iostream>
 #include <mutex>
 #include <stdexcept>
+#include <sstream>
+#include <thread>
 #include <unistd.h>
 
 using namespace std::chrono_literals;
@@ -23,6 +25,13 @@ bool block_inference = false;
 bool inference_entered = false;
 bool fail_inference = false;
 bool throw_inference = false;
+// Streaming knobs, so a test can decide whether a stream starts and what text it
+// hands over.
+bool allow_streaming = false;
+bool streaming = false;
+int stream_passes = 0;
+std::string stream_language;
+std::vector<saxon::StreamSegment> stream_segments;
 std::atomic<int> inference_calls{0};
 std::atomic<size_t> inferred_samples{0};
 std::string executable;
@@ -65,6 +74,45 @@ TranscriptionResult WhisperEngine::transcribe(const int16_t* samples, size_t cou
     if (throw_inference) throw std::runtime_error("test engine exception");
     return {"Test transcription", 1, language, !fail_inference, "test inference failure"};
 }
+
+// Streaming is simulated here so the daemon's routing can be exercised without
+// whisper.cpp. Segments are handed out in the order a test queues them, and the
+// stream can be made to refuse to start.
+bool WhisperEngine::startStreaming(int sample_rate, const std::string& language,
+                                   float temperature, int max_tokens) {
+    std::unique_lock<std::mutex> lock(engine_mutex);
+    if (!allow_streaming) return false;
+    stream_language = language;
+    streaming = true;
+    return true;
+}
+bool WhisperEngine::isStreaming() const { return streaming; }
+void WhisperEngine::stopStreaming() {
+    std::unique_lock<std::mutex> lock(engine_mutex);
+    streaming = false;
+    stream_passes = 0;
+}
+std::vector<StreamSegment> WhisperEngine::pumpStreaming(const int16_t*, size_t count,
+                                                        bool final_pass) {
+    std::unique_lock<std::mutex> lock(engine_mutex);
+    ++stream_passes;
+    inferred_samples = count;
+    if (stream_segments.empty()) return {};
+    // One queued segment per pass, which is enough for the daemon's routing to be
+    // observed without depending on how whisper times anything.
+    std::vector<StreamSegment> out;
+    if (final_pass) {
+        out = stream_segments;
+        stream_segments.clear();
+    } else if (stream_passes > 1) {
+        out.push_back(stream_segments.front());
+        stream_segments.erase(stream_segments.begin());
+    }
+    return out;
+}
+size_t WhisperEngine::tailPaddingSamples(int sample_rate) {
+    return static_cast<size_t>(sample_rate > 0 ? sample_rate : 16000) / 4;
+}
 }
 
 struct Fixture {
@@ -78,8 +126,11 @@ struct Fixture {
         directory = created;
         config_path = directory + "/config.json";
         std::ofstream config(config_path);
-        config << "{\"ffmpeg_path\":\"" << executable
-               << "\",\"database_path\":\"" << directory
+        // The fake FFmpeg stands in for a microphone, so capture is pinned to the
+        // fallback backend rather than whatever this machine's audio unit opens.
+        config << "{\"audio\":{\"backend\":\"ffmpeg\",\"ffmpeg_path\":\""
+               << executable
+               << "\"},\"database_path\":\"" << directory
                << "/history.db\",\"model_dir\":\"" << directory << "\"}";
         config.close();
         // The daemon refuses to load a model whose file is absent, which is the
@@ -116,6 +167,16 @@ struct Fixture {
     }
 };
 
+std::string waitForAudio(Fixture& fixture) {
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (true) {
+        auto status = fixture.call("status");
+        if (has(status, "\"health\":\"streaming\"")) return status;
+        assert(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(10ms);
+    }
+}
+
 void test_capture_without_model_and_retry() {
     Fixture f;
     int calls_before = inference_calls;
@@ -134,6 +195,66 @@ void test_capture_without_model_and_retry() {
     assert(has(f.call("status"), "\"pending_recording\":false"));
     assert(has(f.call("list_history"), "Test transcription"));
     assert(has(f.call("transcribe_recording"), "no_pending_recording"));
+}
+
+void test_capture_diagnostics_survive_stop_and_discard() {
+    Fixture f;
+    auto status = f.call("status");
+    assert(has(status, "\"capture_diagnostics\":{"));
+    assert(has(status, "\"health\":\"idle\""));
+    assert(has(status, "\"first_audio_ms\":null"));
+    auto started = f.call("start_recording");
+    expectOk(started);
+    assert(has(started, "\"capture_diagnostics\":{"));
+    started = waitForAudio(f);
+    assert(has(started, "\"health\":\"streaming\""));
+    assert(has(started, "\"backend\":\"ffmpeg\""));
+    assert(!has(started, "\"first_audio_ms\":null"));
+    const auto session = saxon::getJsonInt(started, "session_id", 0);
+    assert(session == 1);
+    const auto first_audio = saxon::getJsonValue(started, "first_audio_ms");
+    auto stopped = f.call("stop_capture");
+    expectOk(stopped);
+    assert(has(stopped, "\"health\":\"stopped\""));
+    assert(has(stopped, "\"backend_running\":false"));
+    assert(has(stopped, "\"finished\":true"));
+    assert(saxon::getJsonInt(stopped, "received_samples", 0) > 0);
+    const auto elapsed = saxon::getJsonValue(stopped, "elapsed_ms");
+    expectOk(f.call("discard_recording"));
+    status = f.call("status");
+    assert(saxon::getJsonValue(status, "first_audio_ms") == first_audio);
+    assert(saxon::getJsonValue(status, "elapsed_ms") == elapsed);
+    assert(saxon::getJsonInt(status, "session_id", 0) == session);
+    expectOk(f.call("start_recording"));
+    assert(saxon::getJsonInt(f.call("status"), "session_id", 0) == session + 1);
+    expectOk(f.call("stop_capture"));
+}
+
+void test_capture_logs_only_transitions() {
+    Fixture f;
+    std::ostringstream logs;
+    auto* previous = std::clog.rdbuf(logs.rdbuf());
+    f.daemon.logCaptureDiagnostics();
+    assert(logs.str().empty()); // No capture has ever been requested.
+    expectOk(f.call("start_recording"));
+    waitForAudio(f);
+    f.daemon.logCaptureDiagnostics();
+    const auto started_log = logs.str();
+    assert(has(started_log, "[audio_capture]"));
+    assert(has(started_log, "\"first_audio_ms\":"));
+    f.daemon.logCaptureDiagnostics();
+    f.daemon.logCaptureDiagnostics();
+    assert(logs.str() == started_log);
+    expectOk(f.call("stop_capture"));
+    const auto stopped_log = logs.str();
+    assert(stopped_log.size() > started_log.size());
+    assert(has(stopped_log, "\"health\":\"stopped\""));
+    assert(has(stopped_log, "\"finished\":true"));
+    f.daemon.logCaptureDiagnostics();
+    expectOk(f.call("discard_recording"));
+    f.daemon.logCaptureDiagnostics();
+    assert(logs.str() == stopped_log);
+    std::clog.rdbuf(previous);
 }
 
 void test_capture_during_model_loading() {
@@ -342,6 +463,8 @@ int main(int argc, char* argv[]) {
     }
     executable = std::filesystem::canonical(argv[0]).string();
     test_capture_without_model_and_retry();
+    test_capture_diagnostics_survive_stop_and_discard();
+    test_capture_logs_only_transitions();
     test_capture_during_model_loading();
     test_failed_transcription_keeps_audio();
     test_model_unload_does_not_stop_capture();

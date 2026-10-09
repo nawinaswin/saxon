@@ -8,6 +8,11 @@
 #include "recording_session.h"
 #include "transcription_store.h"
 #include "audio_file.h"
+#include "cloud_transcriber.h"
+#include "stream_transcriber.h"
+#include "text_injector.h"
+#include "microphone_permission.h"
+#include "voz_engine.h"
 #include <iostream>
 #include <cstring>
 #include <csignal>
@@ -18,9 +23,11 @@
 #include <system_error>
 #include <charconv>
 #include <vector>
+#include <unistd.h>
 
 #ifdef __APPLE__
 #include <sys/resource.h>
+#include <mach-o/dyld.h>
 #endif
 
 namespace saxon {
@@ -86,6 +93,66 @@ std::string jsonEscape(const std::string& s) {
     }
     return result;
 }
+
+namespace {
+
+// Text arriving from a text field. Surrounding whitespace is almost always an
+// artefact of how it was typed rather than part of the value, and a stray space
+// in a URL or a key is a failure that is hard to see.
+std::string trimmed(const std::string& value) {
+    size_t start = value.find_first_not_of(" \t\r\n");
+    if (start == std::string::npos) return {};
+    size_t end = value.find_last_not_of(" \t\r\n");
+    return value.substr(start, end - start + 1);
+}
+
+// The provider name as the settings picker shows it, so a history entry reads
+// the same way the picker does. An unknown id is shown as typed.
+std::string cloudProviderLabel(const std::string& provider) {    for (const auto& known : cloudProviders()) {
+        if (known.id == provider) return known.label;
+    }
+    return provider.empty() ? "Custom" : provider;
+}
+
+// What the settings window needs to render the provider, the endpoint it
+// resolves to, and whether a key is present. The key itself never leaves the
+// daemon: the response reports only whether one is saved.
+std::string cloudSettingsJson(const DaemonConfig::CloudConfig& cloud) {
+    std::string result = "{";
+    result += "\"enabled\":" + std::string(cloud.enabled ? "true" : "false") + ",";
+    result += "\"provider\":\"" + jsonEscape(cloud.provider) + "\",";
+    result += "\"base_url\":\"" + jsonEscape(cloud.base_url) + "\",";
+    result += "\"endpoint\":\"" + jsonEscape(cloudTranscriptionEndpoint(cloud.provider, cloud.base_url)) + "\",";
+    result += "\"model\":\"" + jsonEscape(cloud.model) + "\",";
+    result += "\"long_model\":\"" + jsonEscape(cloud.long_model) + "\",";
+    result += "\"long_recording_seconds\":" + std::to_string(cloud.long_recording_seconds) + ",";
+    result += "\"prompt\":\"" + jsonEscape(cloud.prompt) + "\",";
+    result += "\"timeout_seconds\":" + std::to_string(cloud.timeout_seconds) + ",";
+    result += "\"has_api_key\":" + std::string(cloud.api_key.empty() ? "false" : "true");
+    result += "}";
+    return result;
+}
+
+std::string captureDiagnosticsJson(const AudioCaptureDiagnostics& report) {
+    const auto timing = [](const std::optional<double>& value) {
+        return value ? std::to_string(*value) : "null";
+    };
+    return "{\"session_id\":" + std::to_string(report.session_id) +
+        ",\"backend\":\"" + jsonEscape(report.backend) + "\"" +
+        ",\"input_device_uid\":\"" + jsonEscape(report.input_device_uid) + "\"" +
+        ",\"health\":\"" + report.health + "\"" +
+        ",\"backend_running\":" + (report.backend_running ? "true" : "false") +
+        ",\"finished\":" + (report.finished ? "true" : "false") +
+        ",\"elapsed_ms\":" + std::to_string(report.elapsed_ms) +
+        ",\"idle_before_start_ms\":" + timing(report.idle_before_start_ms) +
+        ",\"backend_start_ms\":" + timing(report.backend_start_ms) +
+        ",\"first_audio_ms\":" + timing(report.first_audio_ms) +
+        ",\"last_audio_age_ms\":" + timing(report.last_audio_age_ms) +
+        ",\"max_audio_gap_ms\":" + std::to_string(report.max_audio_gap_ms) +
+        ",\"received_samples\":" + std::to_string(report.received_samples) + "}";
+}
+
+} // namespace
 
 // One shape for a history row, including whether a recording survived retention
 // so clients only offer playback where audio actually exists.
@@ -180,10 +247,25 @@ bool hasJsonKey(const std::string& json, const std::string& key) {
 Daemon::Daemon() = default;
 Daemon::~Daemon() { stop(); }
 
-bool Daemon::initialize(const std::string& config_path) {
-    DaemonConfig config = config_path.empty() ? Config::loadDefault() : Config::load(config_path);
+bool Daemon::initialize(const std::string& config_path, bool debug_override) {
+    DaemonConfig config;
+    try {
+        config = config_path.empty() ? Config::loadDefault() : Config::load(config_path);
+    } catch (const std::exception& error) {
+        std::cerr << "[daemon] " << error.what() << std::endl;
+        return false;
+    }
+    if (!config.voz.cache_root.empty()) setenv("SAXON_VOZ_CACHE_ROOT", config.voz.cache_root.c_str(), 1);
+    // The command line wins over the config file so a run can be made verbose
+    // without editing anything that persists.
+    if (debug_override) {
+        config.debug = true;
+        config.audio.rate_guard = true;
+    }
 
     state_.engine = std::make_unique<WhisperEngine>();
+    state_.cloud = std::make_unique<CloudTranscriber>();
+    state_.cloud->configure(config.cloud);
     state_.model_manager = std::make_unique<ModelManager>(
         *state_.engine,
         config.whisper,
@@ -193,19 +275,50 @@ bool Daemon::initialize(const std::string& config_path) {
             : WarmMode::OFFLOAD_ALLOWED,
         std::chrono::seconds(config.model_management.inactivity_timeout_seconds));
 
-    state_.audio_capture = std::make_unique<AudioCapture>(
-        AudioCaptureConfig{
-            config.audio.sample_rate,
-            config.audio.channels,
-            config.audio.format,
-            config.audio.ffmpeg_path,
-            // The saved value is a stable device id; FFmpeg needs the name.
-            avfoundationInputSpec(config.audio.input_device)
-        });
+    AudioCaptureConfig capture_config;
+    capture_config.sample_rate = config.audio.sample_rate;
+    capture_config.channels = config.audio.channels;
+    capture_config.format = config.audio.format;
+    capture_config.ffmpeg_path = config.audio.ffmpeg_path;
+    // The saved value is a stable device id. The Core Audio backend wants the id
+    // itself; FFmpeg's avfoundation input only accepts a name, so it is resolved.
+    capture_config.input_device_uid = config.audio.input_device;
+    capture_config.input_device = avfoundationInputSpec(config.audio.input_device);
+    capture_config.backend = config.audio.backend;
+    capture_config.rate_guard = config.audio.rate_guard;
+    state_.audio_capture = std::make_unique<AudioCapture>(capture_config);
     state_.recording_session = std::make_unique<RecordingSession>(*state_.audio_capture);
+    // Both stream drivers watch the capture buffer, so they are
+    // constructed once the capture object exists.
+    state_.stream = std::make_unique<StreamTranscriber>(*state_.engine, *state_.audio_capture);
+    state_.voz = std::make_unique<VozEngine>(*state_.audio_capture);
+
+    // The Voz helper sits beside the daemon unless the config
+    // names it somewhere else.
+    std::string voz_helper = config.voz.helper_path;
+#ifdef __APPLE__
+    if (voz_helper.empty()) {
+        char executable[PATH_MAX];
+        uint32_t size = sizeof(executable);
+        if (_NSGetExecutablePath(executable, &size) == 0) {
+            const std::string path(executable);
+            const size_t slash = path.find_last_of('/');
+            if (slash != std::string::npos) {
+                voz_helper = path.substr(0, slash) + "/vozd";
+            }
+        }
+    }
+#endif
+    if (voz_helper.empty()) {
+        voz_helper = "vozd";
+    }
+    state_.voz->setHelperPath(voz_helper);
 
     state_.store = std::make_unique<TranscriptionStore>(config.history.database_path);
-    state_.store->initialize();
+    if (!state_.store->initialize()) {
+        std::cerr << "[store] Could not open or migrate history database" << std::endl;
+        return false;
+    }
 
     state_.config = new DaemonConfig(config);
     ipc_server_ = std::make_unique<IpcServer>(config.socket_path);
@@ -253,9 +366,13 @@ void Daemon::stop() {
     }
     if (state_.audio_capture) {
         state_.audio_capture->stopCapture();
+        logCaptureDiagnostics();
     }
     if (state_.engine) {
         state_.engine->unloadModel();
+    }
+    if (state_.voz) {
+        state_.voz->shutdown();
     }
     delete state_.config;
     state_.config = nullptr;
@@ -266,7 +383,26 @@ std::string Daemon::recordingResponse() const {
     auto recording = state_.recording_session->status();
     return okResponse("\"recording\":" + std::string(recording.recording ? "true" : "false") +
         ",\"pending_recording\":" + std::string(recording.pending ? "true" : "false") +
-        ",\"recorded_samples\":" + std::to_string(recording.sample_count));
+        ",\"recorded_samples\":" + std::to_string(recording.sample_count) +
+        ",\"capture_diagnostics\":" + captureDiagnosticsJson(state_.audio_capture->diagnostics()));
+}
+
+void Daemon::logCaptureDiagnostics() {
+    if (!state_.audio_capture) return;
+    std::lock_guard<std::mutex> lock(capture_log_mutex_);
+    const auto report = state_.audio_capture->diagnostics();
+    if (report.session_id == 0) return;
+    const bool has_audio = report.first_audio_ms.has_value();
+    if (report.session_id == logged_capture_session_ &&
+        report.health == logged_capture_health_ && has_audio == logged_first_audio_ &&
+        report.finished == logged_capture_finished_) return;
+    logged_capture_session_ = report.session_id;
+    logged_capture_health_ = report.health;
+    logged_first_audio_ = has_audio;
+    logged_capture_finished_ = report.finished;
+    // Metadata only. Never emit PCM, levels, or transcription text, and never
+    // log from the real-time capture callback.
+    std::clog << "[audio_capture] " << captureDiagnosticsJson(report) << std::endl;
 }
 
 int Daemon::countInstalledModels() const {
@@ -322,6 +458,134 @@ std::string Daemon::listModelsResponse() const {
     return result;
 }
 
+std::string Daemon::activeEngine() const {
+    if (state_.cloud->isConfigured()) return "cloud";
+    // Streaming still runs a local model; it is the delivery that differs.
+    if (engineIsVoz()) return "voz";
+    if (isStreamingOutput()) return "stream";
+    return "local";
+}
+
+bool Daemon::engineIsVozLocked() const {
+    return state_.config && state_.config->transcription.engine == "voz";
+}
+
+bool Daemon::engineIsVoz() const {
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    return engineIsVozLocked();
+}
+
+std::string Daemon::vozStatusJson() const {
+    const auto availability = state_.voz->availability();
+    std::string result = "{\"available\":";
+    result += std::string(availability.helper_present ? "true" : "false");
+    result += ",\"downloaded\":";
+    result += std::string(availability.model_downloaded ? "true" : "false");
+    result += ",\"engine\":\"voz\"}";
+    return result;
+}
+
+bool Daemon::isStreamingOutput() const {
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    return state_.config->transcription.output_mode == "stream";
+}
+
+// Get a local model ready for a recording. Refuses while a stream is running,
+// because the stream and the one-shot transcription drive the same whisper
+// context and whisper.cpp is not safe to run on one from two threads.
+bool Daemon::prepareLocalModel(std::string* error) {
+    if (state_.model_manager->isModelLoaded()) return true;
+
+    std::string selected = state_.model_manager->getSelectedModelName();
+    if (selected.empty()) {
+        *error = "Choose a model, then record again";
+        return false;
+    }
+    try {
+        if (!state_.model_manager->loadModel(selected)) {
+            *error = "Loading " + selected + " failed; load it manually, then record again";
+            return false;
+        }
+    } catch (const std::exception& failure) {
+        *error = "Loading " + selected + " failed: " + failure.what();
+        return false;
+    }
+    return true;
+}
+
+// Close out a stream and build the response both stop commands share in stream
+// mode. The text was typed as it arrived, so there is nothing left to copy or
+// paste: the final pass commits the tail, the result is stored in history, and
+// the recording is consumed rather than left waiting for a transcription that
+// would only duplicate what is already in the document.
+std::string Daemon::finishStreamingResponse() {
+    // The capture buffer has already been emptied into the pending recording by
+    // this point, so the final pass is handed that instead.
+    std::shared_ptr<const std::vector<int16_t>> audio;
+    if (state_.recording_session->status().pending) {
+        audio = state_.recording_session->beginTranscription();
+    }
+
+    std::string text;
+    std::string injection_error;
+    if (engineIsVoz()) {
+        // The final pass over the finished recording, which
+        // is what commits everything the session is still
+        // holding. It runs here rather than at stop time
+        // because the capture buffer is gone by then.
+        if (audio) {
+            state_.voz->finishStreaming(*audio);
+            state_.recording_session->finishTranscription(true);
+        }
+        text = state_.voz->typedText();
+        injection_error = state_.voz->lastError();
+    } else {
+        if (audio) {
+            // One last pass over the whole recording: whisper decides how the
+            // audio ends from the audio that follows it, and this is the only pass
+            // that sees the final word with a tail to judge it by.
+            state_.stream->pump(*audio, true);
+            state_.recording_session->finishTranscription(true);
+        }
+        text = state_.stream->typedText();
+        injection_error = state_.stream->lastError();
+        state_.stream->stop();
+    }
+
+    const int sample_rate = state_.config->audio.sample_rate > 0
+        ? state_.config->audio.sample_rate
+        : 16000;
+    int64_t duration_ms = audio
+        ? static_cast<int64_t>(audio->size()) * 1000 / sample_rate
+        : 0;
+
+    if (!text.empty()) {
+        TranscriptionEntry entry;
+        entry.duration_ms = duration_ms;
+        entry.model = engineIsVoz() ? "Voz"
+                                    : state_.model_manager->getCurrentModelName();
+        entry.text = text;
+        entry.metadata = "{\"output_mode\":\"stream\"}";
+        int64_t entry_id = state_.store->saveTranscription(entry);
+        if (entry_id > 0 && state_.config->history.retain_audio && audio) {
+            state_.store->saveAudio(entry_id, *audio, sample_rate);
+        }
+        applyRetentionPolicy();
+    }
+
+    std::string response = "\"transcription\":\"" + jsonEscape(text) +
+        "\",\"text\":\"" + jsonEscape(text) +
+        "\",\"duration_ms\":" + std::to_string(duration_ms) +
+        ",\"delivery\":\"typed\"";
+    if (!injection_error.empty()) {
+        // The text was produced but may not have reached the application, which
+        // the user needs to know before going looking for it in the document.
+        response += ",\"injection_error\":\"" + jsonEscape(injection_error) + "\"";
+    }
+    response += ",\"recording\":false,\"pending_recording\":false,\"recorded_samples\":0";
+    return okResponse(response);
+}
+
 std::string Daemon::transcribeRecording() {
     auto recording = state_.recording_session->status();
     if (recording.recording) return errorResponse("recording_in_progress", "Stop microphone capture before transcribing");
@@ -331,7 +595,15 @@ std::string Daemon::transcribeRecording() {
     if (!operation.owns_lock()) {
         return errorResponse("model_busy", "Model is busy; your recording is kept in memory. Retry transcription when ready");
     }
-    if (!state_.model_manager->isModelLoaded()) {
+
+    // A ready cloud provider replaces the local engine outright, so a recording
+    // can be transcribed with no local model selected or resident at all.
+    const bool use_cloud = state_.cloud->isConfigured();
+    // Voz runs in the helper on the Neural Engine, so it needs no
+    // local model selected or resident either.
+    const bool use_voz = !use_cloud && engineIsVoz();
+
+    if (!use_cloud && !use_voz && !state_.model_manager->isModelLoaded()) {
         // A selected model that is not resident is the normal state when warm
         // mode is off, so transcription loads it here instead of failing. The
         // recording stays in memory either way if this cannot be done.
@@ -352,23 +624,66 @@ std::string Daemon::transcribeRecording() {
     auto audio = state_.recording_session->beginTranscription();
     if (!audio) return errorResponse("no_pending_recording", "No recording is available for transcription");
 
+    const int sample_rate = state_.config->audio.sample_rate > 0
+        ? state_.config->audio.sample_rate
+        : 16000;
+
     TranscriptionResult result;
-    state_.model_manager->onInferenceStart();
-    try {
-        result = state_.engine->transcribe(
-            audio->data(), audio->size(), state_.config->audio.sample_rate,
-            state_.config->whisper.language, state_.config->whisper.temperature,
-            state_.config->whisper.max_tokens);
-    } catch (const std::exception& error) {
+    // Recorded so a history row says which engine produced it, not just which
+    // local model happened to be resident.
+    std::string model_label;
+    std::string language;
+
+    if (use_cloud) {
+        CloudConfig settings = state_.cloud->config();
+        int seconds = static_cast<int>(audio->size() / static_cast<size_t>(sample_rate));
+        model_label = cloudProviderLabel(settings.provider) + " " +
+                      cloudModelForDuration(settings, seconds);
+        try {
+            result = state_.cloud->transcribe(*audio, sample_rate);
+        } catch (const std::exception& error) {
+            state_.recording_session->finishTranscription(false);
+            return errorResponse("transcription_failed", error.what());
+        } catch (...) {
+            state_.recording_session->finishTranscription(false);
+            return errorResponse("transcription_failed",
+                "Cloud transcription failed; your recording is kept in memory");
+        }
+    } else if (use_voz) {
+        // The helper owns the session, so there is no local
+        // model to load and no inference state to report.
+        model_label = "Voz";
+        try {
+            result = state_.voz->transcribe(*audio, sample_rate);
+        } catch (const std::exception& error) {
+            state_.recording_session->finishTranscription(false);
+            return errorResponse("transcription_failed", error.what());
+        } catch (...) {
+            state_.recording_session->finishTranscription(false);
+            return errorResponse("transcription_failed",
+                "Voz transcription failed; your recording is kept in memory");
+        }
+    } else {
+        model_label = state_.model_manager->getCurrentModelName();
+        state_.model_manager->onInferenceStart();
+        try {
+            result = state_.engine->transcribe(
+                audio->data(), audio->size(), sample_rate,
+                state_.config->whisper.language, state_.config->whisper.temperature,
+                state_.config->whisper.max_tokens);
+        } catch (const std::exception& error) {
+            state_.model_manager->onInferenceEnd();
+            state_.recording_session->finishTranscription(false);
+            return errorResponse("transcription_failed", error.what());
+        } catch (...) {
+            state_.model_manager->onInferenceEnd();
+            state_.recording_session->finishTranscription(false);
+            return errorResponse("transcription_failed", "Transcription failed; your recording is kept in memory");
+        }
         state_.model_manager->onInferenceEnd();
-        state_.recording_session->finishTranscription(false);
-        return errorResponse("transcription_failed", error.what());
-    } catch (...) {
-        state_.model_manager->onInferenceEnd();
-        state_.recording_session->finishTranscription(false);
-        return errorResponse("transcription_failed", "Transcription failed; your recording is kept in memory");
+        language = result.language;
     }
-    state_.model_manager->onInferenceEnd();
+
     if (!result.success) {
         state_.recording_session->finishTranscription(false);
         return errorResponse("transcription_failed", result.error_message);
@@ -376,15 +691,15 @@ std::string Daemon::transcribeRecording() {
 
     TranscriptionEntry entry;
     entry.duration_ms = static_cast<int64_t>(result.duration_ms);
-    entry.model = state_.model_manager->getCurrentModelName();
-    entry.language = result.language;
+    entry.model = model_label;
+    entry.language = language;
     entry.text = result.text;
     entry.metadata = "{\"inference_ms\":" + std::to_string(static_cast<int>(result.duration_ms)) + "}";
     int64_t entry_id = state_.store->saveTranscription(entry);
 
     // Audio is kept only when asked for; the raw samples are otherwise dropped.
     if (entry_id > 0 && state_.config->history.retain_audio) {
-        state_.store->saveAudio(entry_id, *audio, state_.config->audio.sample_rate);
+        state_.store->saveAudio(entry_id, *audio, sample_rate);
     }
     // Keep the stored history within the policy the user chose.
     applyRetentionPolicy();
@@ -451,6 +766,247 @@ std::string Daemon::audioDeviceResponse() const {
     return result;
 }
 
+// The saved cloud settings, plus whether they add up to something the daemon can
+// actually send with. The API key is never part of this.
+std::string Daemon::cloudConfigResponse() const {
+    DaemonConfig::CloudConfig cloud;
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        cloud = state_.config->cloud;
+    }
+    return "\"cloud\":" + cloudSettingsJson(cloud) +
+           ",\"cloud_configured\":" + std::string(state_.cloud->isConfigured() ? "true" : "false");
+}
+
+// Only the fields that actually changed are written, so adjusting one setting
+// does not rewrite the key or the rest of the section. A write that fails
+// leaves the running configuration exactly as it was, which is why `live` is
+// only assigned after every write succeeded.
+bool Daemon::persistCloudConfig(const DaemonConfig::CloudConfig& previous,
+                                const DaemonConfig::CloudConfig& updated) {
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    const std::string& path = state_.config->config_path;
+
+    // A daemon on built-in defaults has no file to write, so the settings are
+    // still accepted and applied for as long as it runs.
+    if (path.empty()) {
+        state_.config->cloud = updated;
+        state_.cloud->configure(updated);
+        return true;
+    }
+
+    auto writeString = [&path](const char* key, const std::string& from, const std::string& to) {
+        return from == to || Config::updateStringSetting(path, "cloud", key, to);
+    };
+    auto writeInt = [&path](const char* key, int from, int to) {
+        return from == to || Config::updateIntSetting(path, "cloud", key, to);
+    };
+    auto writeBool = [&path](const char* key, bool from, bool to) {
+        return from == to || Config::updateBoolSetting(path, "cloud", key, to);
+    };
+
+    bool written =
+        writeString("provider", previous.provider, updated.provider) &&
+        writeString("base_url", previous.base_url, updated.base_url) &&
+        writeString("api_key", previous.api_key, updated.api_key) &&
+        writeString("model", previous.model, updated.model) &&
+        writeString("long_model", previous.long_model, updated.long_model) &&
+        writeString("prompt", previous.prompt, updated.prompt) &&
+        writeInt("long_recording_seconds", previous.long_recording_seconds,
+                 updated.long_recording_seconds) &&
+        writeInt("timeout_seconds", previous.timeout_seconds, updated.timeout_seconds) &&
+        writeBool("enabled", previous.enabled, updated.enabled);
+
+    if (!written) return false;
+
+    state_.config->cloud = updated;
+    state_.cloud->configure(updated);
+    return true;
+}
+
+// Apply a partial cloud settings change. Only the fields present in the request
+// move, so one control cannot reset another back to a default.
+// What a client needs to render the output-mode picker, and whether the daemon
+// is permitted to type into other applications at all.
+std::string Daemon::outputModeResponse() const {
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    return outputModeResponseLocked();
+}
+
+std::string Daemon::outputModeResponseLocked() const {
+    const auto& transcription = state_.config->transcription;
+    std::string result = "\"output_mode\":{";
+    result += "\"mode\":\"" + jsonEscape(transcription.output_mode) + "\",";
+    result += "\"streaming\":" + std::string(
+        state_.stream->isStreaming() || state_.voz->isStreaming() ? "true" : "false") + ",";
+    result += "\"stream_chunk_ms\":" + std::to_string(transcription.stream_chunk_ms) + ",";
+    result += "\"stream_commit_ms\":" + std::to_string(transcription.stream_commit_ms);
+    result += "},";
+    result += "\"injection\":" + injectionResponseLocked();
+    return result;
+}
+
+// Accessibility is the only thing that stops the daemon typing into another
+// application, so it is reported rather than discovered by nothing appearing.
+std::string Daemon::injectionResponseLocked() const {
+    std::string reason;
+    const auto status = TextInjector::permissionStatus();
+    bool available = status.available;
+    if (!available) TextInjector::isAvailable(&reason);
+    std::string result = "{\"available\":";
+    result += std::string(available ? "true" : "false");
+    result += ",\"authorization\":\"" + jsonEscape(status.authorization) + "\"";
+    result += ",\"executable_path\":\"" + jsonEscape(status.executable_path) + "\"";
+    result += ",\"accessibility_trusted\":" + std::string(status.accessibility_trusted ? "true" : "false");
+    result += ",\"event_posting_preflight\":" + std::string(status.event_posting_preflight ? "true" : "false");
+    if (!available) result += ",\"reason\":\"" + jsonEscape(reason) + "\"";
+    result += "}";
+    return result;
+}
+
+std::string Daemon::setCloudConfig(const std::string& request_json) {
+    DaemonConfig::CloudConfig previous;
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        previous = state_.config->cloud;
+    }
+    DaemonConfig::CloudConfig updated = previous;
+    bool changed = false;
+
+    if (hasJsonKey(request_json, "enabled")) {
+        updated.enabled = getJsonBool(request_json, "enabled", previous.enabled);
+        changed = true;
+    }
+
+    if (hasJsonKey(request_json, "provider")) {
+        std::string provider = trimmed(getJsonValue(request_json, "provider"));
+        bool known = false;
+        for (const auto& candidate : cloudProviders()) {
+            if (candidate.id == provider) known = true;
+        }
+        if (!known) {
+            std::string names;
+            for (const auto& candidate : cloudProviders()) {
+                if (!names.empty()) names += ", ";
+                names += candidate.id;
+            }
+            return errorResponse("invalid_params", "Unknown cloud provider: " + provider +
+                                                       ". Choose one of: " + names);
+        }
+        updated.provider = provider;
+        changed = true;
+    }
+
+    if (hasJsonKey(request_json, "base_url")) {
+        updated.base_url = trimmed(getJsonValue(request_json, "base_url"));
+        changed = true;
+    }
+
+    if (hasJsonKey(request_json, "api_key")) {
+        std::string key = trimmed(getJsonValue(request_json, "api_key"));
+        // A provider key can contain an interior space, so only the edges go.
+        updated.api_key = key;
+        changed = true;
+    }
+
+    if (hasJsonKey(request_json, "model")) {
+        std::string model = trimmed(getJsonValue(request_json, "model"));
+        if (model.empty()) {
+            return errorResponse("invalid_params", "The cloud model name cannot be empty");
+        }
+        updated.model = model;
+        changed = true;
+    }
+
+    if (hasJsonKey(request_json, "long_model")) {
+        std::string model = trimmed(getJsonValue(request_json, "long_model"));
+        if (model.empty()) {
+            return errorResponse("invalid_params", "The long-recording model name cannot be empty");
+        }
+        updated.long_model = model;
+        changed = true;
+    }
+
+    if (hasJsonKey(request_json, "prompt")) {
+        updated.prompt = getJsonValue(request_json, "prompt");
+        changed = true;
+    }
+
+    if (hasJsonKey(request_json, "long_recording_seconds")) {
+        int seconds = 0;
+        if (!parseWholeNumber(trimmed(getJsonValue(request_json, "long_recording_seconds")), seconds) ||
+            seconds < 0 || seconds > 86400) {
+            return errorResponse("invalid_params",
+                "long_recording_seconds must be a whole number of seconds between 0 and 86400");
+        }
+        updated.long_recording_seconds = seconds;
+        changed = true;
+    }
+
+    if (hasJsonKey(request_json, "timeout_seconds")) {
+        int seconds = 0;
+        if (!parseWholeNumber(trimmed(getJsonValue(request_json, "timeout_seconds")), seconds) ||
+            seconds < 5 || seconds > 3600) {
+            return errorResponse("invalid_params",
+                "timeout_seconds must be a whole number of seconds between 5 and 3600");
+        }
+        updated.timeout_seconds = seconds;
+        changed = true;
+    }
+
+    if (!changed) {
+        return errorResponse("invalid_params", "No cloud settings were supplied");
+    }
+
+    // Turning cloud transcription on without a usable endpoint or key is
+    // refused here rather than left to fail on the next recording.
+    if (updated.enabled && updated.api_key.empty()) {
+        return errorResponse("cloud_not_configured",
+            "Save an API key before turning cloud transcription on");
+    }
+    if (updated.enabled && cloudTranscriptionEndpoint(updated.provider, updated.base_url).empty()) {
+        return errorResponse("cloud_not_configured",
+            "Enter a base URL for a custom provider before turning cloud transcription on");
+    }
+
+    if (!persistCloudConfig(previous, updated)) {
+        return errorResponse("config_write_failed",
+            "The config file could not be updated, so the cloud settings are unchanged");
+    }
+    return okResponse(cloudConfigResponse());
+}
+
+// Send a tenth of a second of silence to the configured endpoint. It produces no
+// transcription, but it does exercise the URL, the key, the model name, and the
+// whole request path, which is exactly what a user wants to know before
+// dictating with it.
+std::string Daemon::testCloudConfig() {
+    CloudConfig settings = state_.cloud->config();
+
+    if (cloudTranscriptionEndpoint(settings.provider, settings.base_url).empty()) {
+        return errorResponse("cloud_not_configured",
+            "No cloud endpoint is set. Choose a provider or enter a base URL, then test again");
+    }
+    if (settings.api_key.empty()) {
+        return errorResponse("cloud_not_configured",
+            "Save an API key first, then test the connection");
+    }
+
+    const int probe_rate = 16000;
+    std::vector<int16_t> probe(static_cast<size_t>(probe_rate) / 10, 0);
+    std::vector<uint8_t> wav = encodeWav(probe, probe_rate);
+
+    CloudConfig probe_config = settings;
+    // The hint would only skew the result of a request that returns nothing.
+    probe_config.prompt.clear();
+
+    TranscriptionResult result = sendTranscriptionRequest(probe_config, wav);
+    if (!result.success) {
+        return errorResponse("cloud_test_failed", result.error_message);
+    }
+    return okResponse(cloudConfigResponse() + ",\"message\":\"The provider accepted the request\"");
+}
+
 void Daemon::applyRetentionPolicy() {
     std::string mode;
     int days = 0;
@@ -468,6 +1024,12 @@ void Daemon::applyRetentionPolicy() {
     }
 }
 
+// Refuse a model change while a stream is running. The stream and the one-shot
+// transcription share the same whisper context, and unloading under a running
+// decode would free memory it is reading.
+static const char* kStreamingInProgress =
+    "A model cannot be changed while a stream is running";
+
 std::string Daemon::handleCommand(const std::string& request_json) {
     std::string command = getJsonValue(request_json, "command");
 
@@ -483,6 +1045,9 @@ std::string Daemon::handleCommand(const std::string& request_json) {
         WarmMode warm_mode = state_.model_manager->getWarmMode();
 
         std::string result = "{\"ok\":true,";
+        result += "\"pid\":" + std::to_string(getpid()) + ",\"protocol_version\":1,";
+        result += "\"microphone_authorization\":\"" + std::string(microphoneAuthorizationName(microphoneAuthorization())) + "\",";
+        result += "\"downloading_voz\":" + std::string(downloading_voz_ ? "true" : "false") + ",";
         std::string activity = recording.recording ? "recording" : recording.transcribing ? "transcribing" :
             model_state == ModelState::LOADING ? "loading" : model_state == ModelState::UNLOADING ? "unloading" : "ready";
         result += "\"state\":\"" + activity + "\",";
@@ -497,25 +1062,128 @@ std::string Daemon::handleCommand(const std::string& request_json) {
         result += "\"recording\":" + std::string(recording.recording ? "true" : "false") + ",";
         result += "\"pending_recording\":" + std::string(recording.pending ? "true" : "false") + ",";
         result += "\"recorded_samples\":" + std::to_string(recording.sample_count);
+        result += ",\"capture_diagnostics\":" + captureDiagnosticsJson(state_.audio_capture->diagnostics());
+        // Whether cloud transcription will be used, so a client can explain why
+        // dictation works without any local model loaded.
+        result += ",\"cloud_configured\":" + std::string(state_.cloud->isConfigured() ? "true" : "false");
+        // How the text will be delivered, and whether the daemon is allowed to
+        // type it somewhere.
+        result += ",\"engine\":\"" + jsonEscape(activeEngine()) + "\"";
+        result += ",\"voz\":" + vozStatusJson();
+        {
+            std::lock_guard<std::mutex> lock(config_mutex_);
+            result += ",\"local_engine\":\"" + jsonEscape(state_.config->transcription.engine) + "\"";
+            // Keep the schema identical to get_output_mode. A scalar here
+            // prevented the Swift app from decoding status at all.
+            result += "," + outputModeResponseLocked();
+        }
+        result += ",\"streaming\":" + std::string(
+            state_.stream->isStreaming() || state_.voz->isStreaming() ? "true" : "false");
+        result += ",\"injection_available\":" + std::string(
+            TextInjector::isAvailable(nullptr) ? "true" : "false");
         result += "}\n";
         return result;
     }
 
     if (command == "start_recording") {
+        // Stream mode has to refuse before the microphone opens. A recording that
+        // cannot be delivered anywhere is worse than one that never started.
+        if (isStreamingOutput()) {
+            std::string reason;
+            if (!TextInjector::isAvailable(&reason)) {
+                return errorResponse("input_injection_unavailable", reason);
+            }
+        }
+        if (isStreamingOutput() && !state_.cloud->isConfigured()) {
+            if (engineIsVoz()) {
+                // Voz has no model to load; the helper is
+                // what has to be there, and the typing
+                // permission is checked when the session
+                // starts.
+                if (!state_.voz->availability().helper_present) {
+                    return errorResponse("voz_helper_missing",
+                        "Recording not started. The Voz helper is not installed");
+                }
+            } else {
+                std::string error;
+                if (!prepareLocalModel(&error)) {
+                    return errorResponse("model_not_loaded",
+                        "Recording not started. Streaming needs a local model: " + error);
+                }
+            }
+        }
+
         auto result = state_.recording_session->start();
+        logCaptureDiagnostics();
         if (!result.ok) return errorResponse(result.error, result.message);
+
+        if (isStreamingOutput()) {
+            std::string error;
+            bool started = false;
+            if (engineIsVoz()) {
+                started = state_.voz->startStreaming(
+                    state_.config->audio.sample_rate, &error);
+            } else {
+                started = state_.stream->start(state_.config->whisper,
+                    state_.config->transcription,
+                    state_.config->audio.sample_rate, &error);
+            }
+            if (!started) {
+                // Leaving a recording running that can never be delivered would
+                // leave the user talking into a void, so it is undone.
+                state_.recording_session->stop();
+                state_.recording_session->discard();
+                return errorResponse("input_injection_unavailable", error);
+            }
+            if (!engineIsVoz()) {
+                // The model is in use for as long as the stream is, so the manager
+                // reports it as busy and model changes are refused until it ends.
+                state_.model_manager->onInferenceStart();
+            }
+        }
         return recordingResponse();
     }
 
     if (command == "stop_capture" || command == "stop_recording") {
+        const bool voz_streaming = engineIsVoz() && state_.voz->isStreaming();
+        const bool streaming = isStreamingOutput() &&
+                                   (voz_streaming || state_.stream->isStreaming());
+        if (streaming && !voz_streaming) {
+            // Stop pumping first. The last pass needs the finished recording, and
+            // the capture buffer is emptied the moment capture stops.
+            state_.stream->stop();
+        } else if (voz_streaming) {
+            // Same contract: appending stops here, and the
+            // final pass runs once the recording is complete.
+            state_.voz->stopStreaming();
+        }
+
         auto result = state_.recording_session->stop();
+        logCaptureDiagnostics();
         if (!result.ok) return errorResponse(result.error, result.message);
+
+        if (streaming) {
+            state_.model_manager->onInferenceEnd();
+            // Both stop commands land here. The text is already in the document,
+            // so there is nothing left to keep for a later transcription.
+            return finishStreamingResponse();
+        }
+
         // Preserve the existing dictation shortcut while exposing capture and
         // transcription independently to clients that need separate controls.
         return command == "stop_capture" ? recordingResponse() : transcribeRecording();
     }
 
     if (command == "transcribe_recording") {
+        // In stream mode the text was typed as it arrived, so transcribing again
+        // would produce a second copy of a sentence that is already written.
+        if (isStreamingOutput()) {
+            auto recording = state_.recording_session->status();
+            if (!recording.pending) {
+                return errorResponse("no_pending_recording",
+                    "Streaming has already typed this recording as it arrived");
+            }
+        }
         return transcribeRecording();
     }
 
@@ -534,6 +1202,7 @@ std::string Daemon::handleCommand(const std::string& request_json) {
     }
 
     if (command == "load_model") {
+        if (state_.stream->isStreaming()) return errorResponse("model_busy", kStreamingInProgress);
         std::string name = getJsonValue(request_json, "name");
         if (name.empty()) {
             return errorResponse("invalid_params", "name required");
@@ -610,6 +1279,7 @@ std::string Daemon::handleCommand(const std::string& request_json) {
     }
 
     if (command == "unload_model") {
+        if (state_.stream->isStreaming()) return errorResponse("model_busy", kStreamingInProgress);
         std::unique_lock<std::mutex> operation(model_operation_mutex_, std::try_to_lock);
         if (!operation.owns_lock()) return errorResponse("model_busy", "A model operation or transcription is in progress");
         bool ok = state_.model_manager->unloadModel();
@@ -641,6 +1311,93 @@ std::string Daemon::handleCommand(const std::string& request_json) {
 
     if (command == "list_audio_devices") {
         return okResponse(audioDeviceResponse());
+    }
+
+    if (command == "get_cloud") {
+        return okResponse(cloudConfigResponse());
+    }
+
+    if (command == "set_cloud") {
+        return setCloudConfig(request_json);
+    }
+
+    if (command == "clear_cloud_api_key") {
+        // Explicit rather than set_cloud with an empty key, so the intent of
+        // "forget the key" can never be confused with "the field was blank".
+        DaemonConfig::CloudConfig previous;
+        {
+            std::lock_guard<std::mutex> lock(config_mutex_);
+            previous = state_.config->cloud;
+        }
+        DaemonConfig::CloudConfig updated = previous;
+        updated.api_key.clear();
+        // Leaving cloud transcription on with no key would fail every recording,
+        // so it is turned off along with the key.
+        updated.enabled = false;
+
+        if (!persistCloudConfig(previous, updated)) {
+            return errorResponse("config_write_failed",
+                "The config file could not be updated, so the API key is unchanged");
+        }
+        return okResponse(cloudConfigResponse());
+    }
+
+    if (command == "test_cloud") {
+        return testCloudConfig();
+    }
+
+    if (command == "get_output_mode") {
+        return okResponse(outputModeResponse());
+    }
+
+    if (command == "set_output_mode") {
+        auto recording = state_.recording_session->status();
+        if (recording.recording || recording.transcribing ||
+            state_.stream->isStreaming() || state_.voz->isStreaming()) {
+            return errorResponse("streaming_in_progress",
+                "The output mode cannot be changed while recording or transcription is running");
+        }
+        std::string mode = trimmed(getJsonValue(request_json, "mode"));
+        if (mode != "clipboard" && mode != "stream") {
+            return errorResponse("invalid_params",
+                "mode must be clipboard or stream");
+        }
+        if (mode == "stream" && !TextInjector::isAvailable(nullptr)) {
+            // Refused here as well as at record time, so the picker can explain
+            // itself the moment it is used rather than at the next dictation.
+            std::string reason;
+            TextInjector::isAvailable(&reason);
+            return errorResponse("input_injection_unavailable", reason);
+        }
+
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        std::string previous = state_.config->transcription.output_mode;
+        if (previous == mode) return okResponse(outputModeResponseLocked());
+
+        const std::string& path = state_.config->config_path;
+        // A daemon on built-in defaults has no file to write, so the change still
+        // applies for as long as it runs.
+        if (!path.empty() && !Config::updateStringSetting(path, "transcription",
+                                                          "output_mode", mode)) {
+            return errorResponse("config_write_failed",
+                "The config file could not be updated, so the output mode is unchanged");
+        }
+        state_.config->transcription.output_mode = mode;
+        return okResponse(outputModeResponseLocked());
+    }
+
+    if (command == "get_input_injection") {
+        // The status object needs a key of its own: okResponse splices what it is
+        // given straight after "ok":true, so a bare object here would produce
+        // invalid JSON that no client can parse.
+        return okResponse("\"injection\":" + injectionResponseLocked());
+    }
+
+    if (command == "request_input_injection") {
+        // Only ever reached from an explicit button: the prompt is modal, and
+        // asking for permission nobody asked for is hostile.
+        TextInjector::requestPermission();
+        return okResponse("\"injection\":" + injectionResponseLocked());
     }
 
     if (command == "set_input_device") {
@@ -676,7 +1433,8 @@ std::string Daemon::handleCommand(const std::string& request_json) {
                     "The config file could not be updated, so the microphone was left unchanged");
             }
         }
-        state_.audio_capture->setInputDevice(avfoundationInputSpec(id));
+        // The capture takes the stable id and derives whatever its backend needs.
+        state_.audio_capture->setInputDevice(id);
         return okResponse(audioDeviceResponse());
     }
 
@@ -710,6 +1468,7 @@ std::string Daemon::handleCommand(const std::string& request_json) {
     }
 
     if (command == "delete_model") {
+        if (state_.stream->isStreaming()) return errorResponse("model_busy", kStreamingInProgress);
         std::string name = getJsonValue(request_json, "name");
         if (name.empty()) {
             return errorResponse("invalid_params", "name required");
@@ -896,6 +1655,81 @@ std::string Daemon::handleCommand(const std::string& request_json) {
         // it as a string, so the entry's id is not echoed back as a number.
         return okResponse("\"audio_base64\":\"" + base64Encode(audio) +
             "\",\"sample_rate\":" + std::to_string(state_.config->audio.sample_rate));
+    }
+
+    if (command == "get_engine") {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        return okResponse("\"engine\":\"" +
+                              jsonEscape(state_.config->transcription.engine) +
+                              "\",\"voz\":" + vozStatusJson());
+    }
+
+    if (command == "set_engine") {
+        std::unique_lock<std::mutex> operation(model_operation_mutex_, std::try_to_lock);
+        auto recording = state_.recording_session->status();
+        if (!operation.owns_lock() || recording.recording || recording.transcribing ||
+            state_.stream->isStreaming() || state_.voz->isStreaming()) {
+            return errorResponse("streaming_in_progress",
+                "The engine cannot be changed while recording or transcription is running");
+        }
+        std::string engine = trimmed(getJsonValue(request_json, "engine"));
+        if (engine != "whisper" && engine != "voz") {
+            return errorResponse("invalid_params", "engine must be whisper or voz");
+        }
+        {
+            std::lock_guard<std::mutex> lock(config_mutex_);
+            if (state_.config->transcription.engine == engine) {
+                return okResponse("\"engine\":\"" + jsonEscape(engine) +
+                                      "\",\"voz\":" + vozStatusJson());
+            }
+            const std::string& path = state_.config->config_path;
+            // A config that cannot be written leaves the daemon on the
+            // old engine rather than on a setting the user cannot keep.
+            if (!path.empty() &&
+                  !Config::updateStringSetting(path, "transcription",
+                                                 "engine", engine)) {
+                return errorResponse("config_write_failed",
+                    "The config file could not be updated, so the engine is unchanged");
+            }
+            state_.config->transcription.engine = engine;
+        }
+        if (engine != "voz") {
+            // Retire the helper so the Neural Engine session it
+            // holds is freed while whisper is in use.
+            state_.voz->shutdown();
+        }
+        return okResponse("\"engine\":\"" + jsonEscape(engine) +
+                              "\",\"voz\":" + vozStatusJson());
+    }
+
+    if (command == "voz_status") {
+        return okResponse("\"voz\":" + vozStatusJson());
+    }
+
+    if (command == "voz_download") {
+        std::unique_lock<std::mutex> operation(model_operation_mutex_, std::try_to_lock);
+        auto recording = state_.recording_session->status();
+        if (!operation.owns_lock() || recording.recording || recording.transcribing ||
+            state_.stream->isStreaming() || state_.voz->isStreaming()) {
+            return errorResponse("model_busy", "Wait until dictation finishes before downloading Voz");
+        }
+        std::string error;
+        struct DownloadGuard {
+            std::atomic<bool>& active;
+            explicit DownloadGuard(std::atomic<bool>& flag) : active(flag) { active = true; }
+            ~DownloadGuard() { active = false; }
+        } download_guard(downloading_voz_);
+        // The helper reports its own progress on the log; the
+        // response waits for the download to finish, the same
+        // way a model load does.
+        if (!state_.voz->downloadModel(&error, [](double fraction) {
+            std::clog << "[voz] model download: "
+                      << static_cast<int>(fraction * 100) << "%" << std::endl;
+        })) {
+            return errorResponse("voz_download_failed", error);
+        }
+        return okResponse("\"voz\":" + vozStatusJson() +
+                              ",\"message\":\"The Voz model is downloaded\"");
     }
 
     if (command == "shutdown") {

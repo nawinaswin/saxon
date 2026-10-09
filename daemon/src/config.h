@@ -33,6 +33,9 @@ struct DaemonConfig {
     std::string log_path;
     // Absolute path this configuration was read from; empty when defaults are used.
     std::string config_path;
+    // Global debug switch. Enables the audio rate guard and extra audio
+    // telemetry, which cost a little CPU and are otherwise off.
+    bool debug = false;
 
     struct AudioConfig {
         int sample_rate = 16000;
@@ -40,6 +43,12 @@ struct DaemonConfig {
         std::string format = "s16";
         std::string ffmpeg_path = "ffmpeg";
         std::string input_device;
+        // "coreaudio" (default) or "ffmpeg". FFmpeg is the fallback for systems
+        // where the audio unit cannot be opened.
+        std::string backend = "coreaudio";
+        // Measure the delivered sample rate against the wall clock and resample
+        // it back to sample_rate when it deviates. Implied by daemon.debug.
+        bool rate_guard = false;
     } audio;
 
     WhisperConfig whisper;
@@ -66,7 +75,67 @@ struct DaemonConfig {
         std::string retention_mode = "days";
         bool retain_audio = false;
     } history;
+
+    // Cloud transcription hands the recording to an OpenAI-compatible speech to
+    // text endpoint instead of running it through whisper.cpp. The provider only
+    // supplies a default base URL; every field can be overridden, so a custom
+    // or self-hosted endpoint is a URL rather than a new provider.
+    struct CloudConfig {
+        bool enabled = false;
+        // "groq", "openai", or "custom". Anything else falls back to "custom",
+        // which has no default URL and therefore requires base_url.
+        std::string provider = "groq";
+        // Overrides the provider default when set. The transcription path is
+        // appended to it, so a URL that already ends in the API root is what
+        // belongs here.
+        std::string base_url;
+        std::string api_key;
+        std::string model = "whisper-large-v3-turbo";
+        // Used instead of model once a recording passes long_recording_seconds.
+        std::string long_model = "whisper-large-v3";
+        int long_recording_seconds = 1000;
+        // Words handed to the provider as context for the transcription.
+        std::string prompt;
+        int timeout_seconds = 120;
+    } cloud;
+
+    // Where a transcription is delivered, and how streaming is paced.
+    //
+    // "clipboard" is the original behaviour: wait for the whole transcription,
+    // copy it, and paste it in one go. "stream" types the text into the focused
+    // application as whisper.cpp produces it, and never touches the clipboard or
+    // the paste machinery.
+    struct TranscriptionConfig {
+        std::string output_mode = "clipboard";
+        // How much newly captured audio is handed to whisper at a time while
+        // streaming. Smaller feels more immediate and costs more CPU per second
+        // of speech; larger is cheaper but lags further behind the speaker.
+        int stream_chunk_ms = 1000;
+        // How far behind the newest audio a segment has to fall before its text
+        // counts as settled and is typed. This is what stops a word that whisper
+        // is still revising from being typed and then contradicted.
+        int stream_commit_ms = 800;
+        // Which local engine transcribes: "whisper" (the default)
+        // or "voz", which runs in the vozd helper on the Neural
+        // Engine. A configured cloud provider still takes
+        // precedence over both.
+        std::string engine = "whisper";
+    } transcription;
+
+    // The Voz recognizer lives in a Swift helper the daemon
+    // supervises; only its location is configured here.
+    struct VozConfig {
+        // Path of the vozd binary. Empty means the one
+        // beside the daemon, which is where install.sh
+        // puts it.
+        std::string helper_path;
+        std::string cache_root;
+    } voz;
 };
+
+// The nested name is spelled often enough that the short one is worth having.
+using CloudConfig = DaemonConfig::CloudConfig;
+using OutputModeConfig = DaemonConfig::TranscriptionConfig;
 
 class Config {
 public:

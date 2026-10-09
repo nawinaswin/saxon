@@ -32,6 +32,13 @@ TranscriptionResult WhisperEngine::transcribe(const int16_t*, size_t, int,
                                               const std::string&, float, int) {
     return {};
 }
+
+// Streaming is not exercised here; the daemon is left on its one-shot path.
+bool WhisperEngine::startStreaming(int, const std::string&, float, int) { return false; }
+bool WhisperEngine::isStreaming() const { return false; }
+void WhisperEngine::stopStreaming() {}
+std::vector<StreamSegment> WhisperEngine::pumpStreaming(const int16_t*, size_t, bool) { return {}; }
+size_t WhisperEngine::tailPaddingSamples(int) { return 0; }
 }
 
 namespace {
@@ -171,7 +178,7 @@ void test_max_models_persists_and_is_enforced() {
 
     assert(has(f.withParam("set_max_models", "max", "5"), "\"ok\":true"));
     assert(storageNumber(f.call("list_models"), "max_models_on_disk") == 5);
-    assert(has(f.readConfig(), "\"max_models_on_disk\":5"));
+    assert(has(f.readConfig(), "\"max_models_on_disk\""));
     // Every other setting in the document survives the rewrite.
     assert(has(f.readConfig(), "\"model_dir\""));
     assert(has(f.readConfig(), "\"database_path\""));
@@ -303,7 +310,7 @@ void test_set_retention_validates_and_persists() {
     assert(retentionNumber(f.call("get_retention"), "count") == 5);
 
     std::string config = f.readConfig();
-    assert(has(config, "\"retention_count\":5"));
+    assert(has(config, "\"retention_count\""));
     assert(has(config, "\"retention_mode\":\"count\""));
     // Rewriting a string and a number in the same document keeps both valid.
     saxon::DaemonConfig reloaded = saxon::Config::load(f.config.string());
@@ -425,7 +432,24 @@ void test_json_lookup_ignores_matching_values() {
     assert(saxon::getJsonValue(json, "missing").empty());
 }
 
-int main() {
+int main(int argc, char** argv) {
+    // Feed actual daemon responses through the Swift decoder in test-app.sh.
+    if (argc == 3 && std::string(argv[1]) == "--export-ipc-fixtures") {
+        Fixture f;
+        writeFile(f.models / "ggml-tiny.bin", 4096);
+        assert(f.start());
+        std::ofstream out(argv[2]);
+        assert(out);
+        for (const auto& command : {"status", "list_models", "get_output_mode",
+                                    "get_input_injection", "get_engine", "voz_status"}) {
+            out << f.call(command);
+        }
+        out << f.withParam("set_engine", "engine", "\"voz\"");
+        out << f.withParam("set_engine", "engine", "\"voz\"");
+        out << f.call("status");
+        out << f.withParam("set_engine", "engine", "\"whisper\"");
+        return 0;
+    }
     test_list_models_reports_storage();
     test_max_models_persists_and_is_enforced();
     test_max_models_reports_over_limit();

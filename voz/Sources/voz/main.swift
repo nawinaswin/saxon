@@ -62,7 +62,7 @@ struct VozCLI {
 
         do {
             let loadStart = Date()
-            let voz = try await Voz()
+            let voz = try await Voz(cacheRoot: ProcessInfo.processInfo.environment["SAXON_VOZ_CACHE_ROOT"])
             let loadTime = Date().timeIntervalSince(loadStart)
 
             let start = Date()
@@ -92,14 +92,15 @@ struct VozCLI {
     }
 
     static func ensureDownloaded(quiet: Bool) async throws {
-        if Voz.isDownloaded() {
+        let cacheRoot = ProcessInfo.processInfo.environment["SAXON_VOZ_CACHE_ROOT"]
+        if Voz.isDownloaded(cacheRoot: cacheRoot) {
             if !quiet { print("Voz model is already downloaded.") }
             return
         }
         if !quiet {
             print("Downloading the Voz model (467 MB, one time)…")
         }
-        try await Voz.download { progress in
+        try await Voz.download(cacheRoot: cacheRoot) { progress in
             let percent = Int(progress.fraction * 100)
             let line = "\r  \(percent)%   "
             FileHandle.standardError.write(line.data(using: .utf8) ?? Data())

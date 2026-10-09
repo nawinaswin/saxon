@@ -1,6 +1,75 @@
 # macOS Audio Notes
 
+> Historical investigation notes: paths and direct/nohup launch recipes below
+> describe earlier builds and are not the current workflow. Use `make run` or
+> `make PROFILE=release install`, which launch the bundled engine in the user's
+> GUI launchd domain. `nohup` alone is not a general explanation for TCC/audio
+> failures. See [the current workflow](installation.md) and diagnose the running
+> process, permission verdict and capture diagnostics before changing anything.
+
+
 > These notes document macOS-specific audio behavior encountered during development of saxon's microphone capture pipeline. They serve as a reference for future developers working on audio features on macOS.
+
+---
+
+## 0. FFmpeg avfoundation Under-Delivers Audio (and Why It Was Replaced)
+
+FFmpeg's `avfoundation` demuxer reports audio duration in real time but writes
+substantially fewer samples than that duration implies. Measured on macOS 27:
+
+| microphone | audio delivered vs. wall clock |
+| --- | --- |
+| `MacBook Pro Microphone` | 83.6% |
+| `locked inbuilt microphone` | 82.7% |
+| `DeepBlueBass` (system default, `:0`) | 92.7%, and unstable: sometimes pure silence, sometimes +80% |
+
+FFmpeg's own statistics make the gap visible. Requesting 8 seconds:
+
+```
+time=00:00:07.56  elapsed=0:00:07.58     <- FFmpeg believes it delivered 7.56s
+final file size:  7.147s of audio        <- the file holds 7.147s
+```
+
+The consequence is severe and easy to misread. You speak for 3 seconds, the file
+holds 2.5 seconds of it, and playing that back at the declared 16 kHz plays
+**~1.20x too fast with the pitch ~20% sharp**. Roughly 17% of consonants is simply
+missing. Whisper is then fed sped-up speech and returns garbage, which looks like a
+model problem but is not one.
+
+It is not a resampling artifact: the shortfall is identical with no `-ar` at all,
+and `-thread_queue_size` / `-fflags nobuffer` do not change it.
+
+**This is why capture no longer uses FFmpeg.** The daemon now drives the Core Audio
+device IOProc directly (`daemon/src/coreaudio_capture.cpp`), which delivers 99.9-101.2%
+of wall clock with an exact frame count per callback. FFmpeg remains available as
+`audio.backend: "ffmpeg"` for fallback use.
+
+### Two API traps on current macOS
+
+Both cost real debugging time and are easy to repeat.
+
+**A HAL output unit's input callback returns no data.** Configuring
+`kAudioUnitSubType_HALOutput` with input on bus 1 and
+`kAudioOutputUnitProperty_SetInputCallback` looks correct and compiles, but on
+macOS 26 and later the callback is invoked with a **null** `ioData` every time. The
+callback fires at the right cadence and delivers silence, so nothing errors.
+`AudioUnitRender` on the input bus is not an alternative: it returns
+`kAudio_ParamError` (-50). Use `AudioDeviceCreateIOProcID` + `AudioDeviceStart`
+instead, which also allows selecting a specific device.
+
+**`AudioConverterFillComplexBuffer` truncates unless you signal end-of-input
+correctly.** Returning `kAudioConverterErr_InvalidInputSize` from the input
+callback makes the converter silently discard the frames it is still holding.
+Measured with 1 second of input at 16 kHz:
+
+| end-of-input signal | result | ratio |
+| --- | --- | --- |
+| `kAudioConverterErr_InvalidInputSize` | 7424 frames | 0.464 (3.6% short) |
+| `noErr` with `*ioNumberDataPackets = 0` | 8000 frames | 0.500 (exact) |
+
+Returning `noErr` with a packet count of zero makes the converter flush its tail.
+A 3.6% shortfall in both directions is enough to drift a whole recording fast, so
+this matters even when the source rate is correct.
 
 ---
 

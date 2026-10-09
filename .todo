@@ -1,6 +1,17 @@
-- name of app + name of drop down
-- recording button fix size and colour 
+- name of app + name of drop down •
+- recording button fix size and colour
+- other desigin layout problems 
+    - spacing in the menu drop down
+    - layout in rentention policy 
+- audio access why use ffmpeg? make it optional and use avfoundations
 - cursor loss of focus mid generation or during recording dont past let manual paste
 - add keep mic warm repo
-- add online transcript with custom endpoints
 - add cursor animation
+- fuzzy rule for online or local model use
+    - cpu temp, ram, charge/charging-info
+    - api call count
+- keep warm and eviction rule based on fuzzy rules
+    - with slider
+- menu bar app enable button
+- use not audio only models but like gemini 4 e2b for transcirbing + enchancer
+- evaluate voz (desert-ant-labs) as local transcription engine, on-device neural engine; standalone endpoint in voz/

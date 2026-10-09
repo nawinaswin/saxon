@@ -33,6 +33,8 @@ int main() {
         check(extract_text(JsonReader(R"({"text":"fallback"})").object()) == "fallback", "text fallback");
         check(extract_text(JsonReader(R"({"nested":{"text":"wrong"},"text":"right"})").object()) == "right", "top-level fields only");
         check(extract_text(JsonReader(R"({"ok":true,"entries":[{"text":"not a transcription"}]})").object()).empty(), "history is not pasted");
+        check(already_typed(JsonReader(R"({"ok":true,"delivery":"typed","text":"already delivered"})").object()), "streamed result must not be pasted twice");
+        check(!already_typed(JsonReader(R"({"ok":true,"text":"typed"})").object()), "batch result still needs paste");
         check(!JsonReader(R"({"ok":false,"message":"contains \"ok\":true"})").object().at("ok").boolean, "error boolean cannot be spoofed by text");
         JsonReader(R"({"nested":[null,true,false,{},[],0,-12.34e+5]})").object();
         for (const char* malformed : {R"({"ok":true)", R"({"text":"\q"})", R"({"text":"\ud800"})", R"({"text":"\udc00"})", R"({"n":01})", R"({"n":1.})", R"({"ok":true,})", R"({"ok":true}garbage)"}) {
@@ -45,6 +47,7 @@ int main() {
 
         const std::vector<std::pair<std::string, std::string>> commands = {
             {"status", "status"}, {"start", "start_recording"}, {"stop", "stop_recording"},
+            {"permissions", "get_input_injection"},
             {"start-recording", "start_recording"}, {"stop-recording", "stop_recording"},
             {"stop-capture", "stop_capture"}, {"transcribe-recording", "transcribe_recording"},
             {"discard-recording", "discard_recording"},

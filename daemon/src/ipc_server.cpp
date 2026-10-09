@@ -9,6 +9,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 
 namespace saxon {
 namespace {
@@ -67,6 +68,28 @@ bool IpcServer::start(CommandHandler handler) {
     if (running_) return true;
 
     handler_ = std::move(handler);
+    struct LockFile {
+        int fd;
+        ~LockFile() { if (fd >= 0) close(fd); }
+    } lease{open((socket_path_ + ".lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600)};
+    struct stat owner{};
+    if (lease.fd < 0 || fstat(lease.fd, &owner) != 0 || owner.st_uid != getuid() ||
+        flock(lease.fd, LOCK_EX | LOCK_NB) != 0) return false;
+    if (lstat(socket_path_.c_str(), &owner) == 0) {
+        if (!S_ISSOCK(owner.st_mode) || owner.st_uid != getuid()) return false;
+        int probe = socket(AF_UNIX, SOCK_STREAM, 0);
+        sockaddr_un existing{};
+        existing.sun_family = AF_UNIX;
+        if (probe < 0 || socket_path_.size() >= sizeof(existing.sun_path)) {
+            if (probe >= 0) close(probe);
+            return false;
+        }
+        memcpy(existing.sun_path, socket_path_.c_str(), socket_path_.size() + 1);
+        int result = connect(probe, reinterpret_cast<sockaddr*>(&existing), sizeof(existing));
+        int error = errno;
+        close(probe);
+        if (result == 0 || (error != ECONNREFUSED && error != ENOENT)) return false;
+    }
     unlink(socket_path_.c_str());
 
     server_fd_ = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -117,6 +140,8 @@ bool IpcServer::start(CommandHandler handler) {
         unlink(socket_path_.c_str());
         return false;
     }
+    lock_fd_ = lease.fd;
+    lease.fd = -1;
     return true;
 }
 
@@ -146,6 +171,8 @@ void IpcServer::stop() {
         if (client->thread.joinable()) client->thread.join();
     }
     unlink(socket_path_.c_str());
+    if (lock_fd_ >= 0) close(lock_fd_);
+    lock_fd_ = -1;
 }
 
 void IpcServer::reapClients() {
