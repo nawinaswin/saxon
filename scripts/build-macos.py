@@ -189,7 +189,7 @@ def package(layout):
         "CFBundlePackageType": "APPL", "CFBundleVersion": "2", "CFBundleShortVersionString": "1.1",
         "LSBackgroundOnly": True, "LSMinimumSystemVersion": minimum,
         "NSMicrophoneUsageDescription": "Saxon records microphone audio only when you start dictation.",
-        "NSAccessibilityUsageDescription": "Saxon types your dictation into the application you are using.",
+        "NSAccessibilityUsageDescription": "Saxon types dictation and can send a paste shortcut to the application you are using.",
         "NSAppleEventsUsageDescription": "The optional command-line paste action asks System Events to paste your dictation.",
     })
     for library in relocate_libraries(engine, pairs): sign(library, identity)

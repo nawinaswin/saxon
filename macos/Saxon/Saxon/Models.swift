@@ -285,9 +285,9 @@ struct CloudSettings: Codable, Equatable {
     var isActive: Bool { isUsable }
 }
 
-// Where finished text goes. Clipboard leaves it on the pasteboard for a manual
-// paste, which works everywhere; stream types it into whatever app is in front,
-// which is faster but needs Accessibility permission.
+// Where finished text goes. Clipboard keeps the completed text on the pasteboard
+// and can optionally send a paste shortcut; stream types into the front app as
+// the text arrives. Both forms of event injection need Accessibility permission.
 enum OutputMode: String, Codable, CaseIterable, Identifiable {
     case clipboard
     case stream
@@ -313,7 +313,7 @@ enum OutputMode: String, Codable, CaseIterable, Identifiable {
     var explanation: String {
         switch self {
         case .clipboard:
-            return "Puts the finished text on the clipboard so you can paste it yourself."
+            return "Copies finished text to the clipboard. General Settings can also send ⌘V automatically after copying."
         case .stream:
             return "Types the text into the app you are using while you talk, so you do not have to paste at the end."
         }
@@ -589,6 +589,7 @@ enum DaemonCommand {
     case getInputInjection
     // Only ever sent from an explicit button: the macOS prompt it raises is modal.
     case requestInputInjection
+    case pasteClipboard
     case getEngine
     case setEngine(engine: String)
     case getVozStatus
@@ -627,6 +628,7 @@ enum DaemonCommand {
         case .setOutputMode: return "set_output_mode"
         case .getInputInjection: return "get_input_injection"
         case .requestInputInjection: return "request_input_injection"
+        case .pasteClipboard: return "paste_clipboard"
         case .getEngine: return "get_engine"
         case .setEngine: return "set_engine"
         case .getVozStatus: return "voz_status"
@@ -642,7 +644,7 @@ enum DaemonCommand {
              .getRetention, .shutdown, .clearHistory, .listAudioDevices,
              .getCloud, .clearCloudAPIKey, .testCloud, .getOutputMode,
              .getInputInjection, .requestInputInjection, .getEngine,
-             .getVozStatus, .vozDownload:
+             .pasteClipboard, .getVozStatus, .vozDownload:
             return nil
         case .loadModel(let name):
             return ["name": AnyCodable(name)]

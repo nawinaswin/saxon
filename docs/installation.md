@@ -1,3 +1,9 @@
+> Current development workflow: installation is paused. Use `make all`, `make run`,
+> and `make debug` from the checkout. The app is under `build/dev`; persistent
+> state, preferences, logs, models, and runtime socket are under `.local/dev`.
+> `make clean` preserves `.local`. The installation procedures below document
+> the deferred distribution workflow, not the current default.
+
 # macOS development and installation
 
 ## Requirements
@@ -101,18 +107,20 @@ security find-identity -v -p codesigning
 SAXON_SIGNING_IDENTITY='certificate name or SHA-1' make all
 ```
 
+Reinstall verifies both bundles and retains the existing executable files when their signed bundle hashes match. Its output identifies the engine that needs typing permission and reports whether that engine's designated requirement changed. It also unregisters the selected profile's packaged and raw Xcode build copies from LaunchServices before registering the installed bundle. This does not remove entries from macOS privacy settings or reset permissions. Build products remain on disk for incremental compilation; the `~/bin` CLI is a symlink into the installed engine, not a separate installation. Use `make PROFILE=release diagnose` (or `PROFILE=dev`) to see the actual paths and live permission result. Repeated identical reinstalls cannot repair a denied grant.
+
 Moving from the old loose `saxdictationd` installation to the engine bundle, changing signing identities, or switching dev/release profiles can require one new grant. No script can transfer an old grant to new code. This machine had no valid code-signing identity during validation, so certificate-backed permission continuity remains untested. Apple's [code-signing requirements](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements) explain how code identity controls access to privacy-protected resources.
 
 | Permission | Needed by / behavior |
 | --- | --- |
 | Microphone | Engine queries `AVCaptureDevice` silently. Capture prompts only when authorization is undetermined; denied/restricted states produce explicit errors. After responding to a first-time prompt, start recording again. |
-| Accessibility / Device Control and Data Access | Engine for typing; live event-posting check runs in the daemon, silently, before use; Grant Access is explicit |
+| Accessibility / Device Control and Data Access | Engine for typing or automatic ⌘V paste; live event-posting check runs in the daemon, silently, before use; Grant Access is explicit |
 | Screen Recording | Not used; pointer animation and offscreen GUI tests do not capture the screen |
-| Automation | Optional CLI batch paste through System Events; may be attributed to the invoking terminal; app clipboard mode and streamed typing do not use it |
+| Automation | Not required for dictation paste; both GUI and CLI ask the engine to post the paste shortcut |
 | Files and Folders / Full Disk Access | No blanket grant required for the default owned Library paths; custom protected paths can be denied by macOS |
 | Contacts, email, browsing history | No corresponding APIs or requested permissions; macOS's broad Accessibility description is not a list of Saxon features |
 
-Voz processes audio received from the daemon; granting `vozd` Accessibility does not authorize daemon typing. The preserved caret/text-field tracking code is dormant in pointer mode and does not request access at launch. A denied typing grant leaves Copy When Done usable and exposes Check Again; it does not repeatedly prompt.
+Voz processes audio received from the daemon; granting `vozd` Accessibility does not authorize daemon typing or paste shortcuts. The preserved caret/text-field tracking code is dormant in pointer mode and does not request access at launch. Without the grant, Copy When Done still updates the clipboard; auto-paste and streamed typing need the grant. Saxon exposes Check Again and does not repeatedly prompt.
 
 Inspect **Settings → General → Permission Details → Show Engine**, and grant the exact engine app shown there. Remove a stale old entry with **−** and add that engine with **+** if a checked old entry does not authorize the live process. Existing unrelated permission entries are never changed. `make diagnose` uses signatures and public typing/microphone permission checks; protected TCC databases are neither opened nor edited. `lsregister` handles LaunchServices registration only, not permissions.
 

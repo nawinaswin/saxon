@@ -535,7 +535,7 @@ std::string Daemon::finishStreamingResponse() {
         // because the capture buffer is gone by then.
         if (audio) {
             state_.voz->finishStreaming(*audio);
-            state_.recording_session->finishTranscription(true);
+            state_.recording_session->finishTranscription(state_.voz->lastError().empty());
         }
         text = state_.voz->typedText();
         injection_error = state_.voz->lastError();
@@ -545,12 +545,14 @@ std::string Daemon::finishStreamingResponse() {
             // audio ends from the audio that follows it, and this is the only pass
             // that sees the final word with a tail to judge it by.
             state_.stream->pump(*audio, true);
-            state_.recording_session->finishTranscription(true);
+            state_.recording_session->finishTranscription(state_.stream->lastError().empty());
         }
         text = state_.stream->typedText();
         injection_error = state_.stream->lastError();
         state_.stream->stop();
     }
+    // Model changes must remain blocked through the final decode and teardown.
+    if (!engineIsVoz()) state_.model_manager->onInferenceEnd();
 
     const int sample_rate = state_.config->audio.sample_rate > 0
         ? state_.config->audio.sample_rate
@@ -573,6 +575,13 @@ std::string Daemon::finishStreamingResponse() {
         applyRetentionPolicy();
     }
 
+    if (!injection_error.empty()) {
+        return "{\"ok\":false,\"error\":\"streaming_failed\",\"message\":\"" +
+            jsonEscape(injection_error + ". Recording kept for recovery; some text may already have been typed.") +
+            "\",\"transcription\":\"" + jsonEscape(text) +
+            "\",\"delivery\":\"partial\",\"recording\":false,\"pending_recording\":" +
+            std::string(state_.recording_session->status().pending ? "true" : "false") + "}\n";
+    }
     std::string response = "\"transcription\":\"" + jsonEscape(text) +
         "\",\"text\":\"" + jsonEscape(text) +
         "\",\"duration_ms\":" + std::to_string(duration_ms) +
@@ -1079,6 +1088,8 @@ std::string Daemon::handleCommand(const std::string& request_json) {
         }
         result += ",\"streaming\":" + std::string(
             state_.stream->isStreaming() || state_.voz->isStreaming() ? "true" : "false");
+        result += ",\"stream_error\":\"" + jsonEscape(state_.stream->lastError()) + "\"";
+        result += ",\"stream_passes\":" + std::to_string(state_.stream->passes());
         result += ",\"injection_available\":" + std::string(
             TextInjector::isAvailable(nullptr) ? "true" : "false");
         result += "}\n";
@@ -1086,6 +1097,7 @@ std::string Daemon::handleCommand(const std::string& request_json) {
     }
 
     if (command == "start_recording") {
+        std::lock_guard<std::mutex> recording_lock(recording_operation_mutex_);
         // Stream mode has to refuse before the microphone opens. A recording that
         // cannot be delivered anywhere is worse than one that never started.
         if (isStreamingOutput()) {
@@ -1094,7 +1106,7 @@ std::string Daemon::handleCommand(const std::string& request_json) {
                 return errorResponse("input_injection_unavailable", reason);
             }
         }
-        if (isStreamingOutput() && !state_.cloud->isConfigured()) {
+        if (isStreamingOutput()) {
             if (engineIsVoz()) {
                 // Voz has no model to load; the helper is
                 // what has to be there, and the typing
@@ -1145,13 +1157,14 @@ std::string Daemon::handleCommand(const std::string& request_json) {
     }
 
     if (command == "stop_capture" || command == "stop_recording") {
+        std::lock_guard<std::mutex> recording_lock(recording_operation_mutex_);
         const bool voz_streaming = engineIsVoz() && state_.voz->isStreaming();
         const bool streaming = isStreamingOutput() &&
                                    (voz_streaming || state_.stream->isStreaming());
         if (streaming && !voz_streaming) {
-            // Stop pumping first. The last pass needs the finished recording, and
-            // the capture buffer is emptied the moment capture stops.
-            state_.stream->stop();
+            // Stop accepting passes, then close the microphone immediately.
+            // Joining the worker must not destroy the decoder before finalizing.
+            state_.stream->requestStop();
         } else if (voz_streaming) {
             // Same contract: appending stops here, and the
             // final pass runs once the recording is complete.
@@ -1159,11 +1172,17 @@ std::string Daemon::handleCommand(const std::string& request_json) {
         }
 
         auto result = state_.recording_session->stop();
+        if (streaming && !voz_streaming) state_.stream->stopPumping();
         logCaptureDiagnostics();
-        if (!result.ok) return errorResponse(result.error, result.message);
+        if (!result.ok) {
+            if (streaming && !voz_streaming) {
+                state_.stream->stop();
+                state_.model_manager->onInferenceEnd();
+            }
+            return errorResponse(result.error, result.message);
+        }
 
         if (streaming) {
-            state_.model_manager->onInferenceEnd();
             // Both stop commands land here. The text is already in the document,
             // so there is nothing left to keep for a later transcription.
             return finishStreamingResponse();
@@ -1398,6 +1417,14 @@ std::string Daemon::handleCommand(const std::string& request_json) {
         // asking for permission nobody asked for is hostile.
         TextInjector::requestPermission();
         return okResponse("\"injection\":" + injectionResponseLocked());
+    }
+
+    if (command == "paste_clipboard") {
+        std::string error;
+        if (!TextInjector::pasteClipboard(&error)) {
+            return errorResponse("input_injection_unavailable", error);
+        }
+        return okResponse();
     }
 
     if (command == "set_input_device") {

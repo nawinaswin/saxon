@@ -19,17 +19,23 @@ make test         # Component, interoperability and isolated lifecycle tests
 make run          # Development GUI + daemon, without installation
 ```
 
-`PROFILE=dev` is the default, with `Saxon Dev.app`, separate preferences/data and
-a separate daemon socket. Quit `make run` before rebuilding its bundle. For your
-normal installation:
+`PROFILE=dev` is the default. All Saxon development files stay in this checkout:
 
-```sh
-make PROFILE=release install
-open "$HOME/Applications/Saxon.app"
-```
+- App and helpers: `build/dev/Saxon Dev.app`
+- Config, models, history, GUI preferences: `.local/dev/data/`
+- Logs, cache and socket: `.local/dev/{logs,cache,run}/`
+- Command-line control: `./scripts/dev-ctl start` / `stop` / `permissions`
+
+Use `make run` to launch the GUI and daemon together; quit the GUI to stop the
+session. `make debug` starts LLDB. Quit before rebuilding. `make clean` removes
+build products and preserves `.local`. Installation/reinstallation is paused.
+For Accessibility, select `build/dev/Saxon Dev.app/Contents/Helpers/Saxon Engine.app`.
+Microphone and Accessibility grants are still stored by macOS, and cannot be
+made project-local. Changed ad-hoc engine builds can still require a fresh grant.
+Apple tooling may keep its own system caches; Saxon's runtime paths are local.
 
 Whisper and Voz are both included by `make all`; models are downloaded explicitly
-in Settings → Models or with `PROFILE=release ./scripts/download-model.sh ggml-small.bin`.
+in Settings → Models or with `./scripts/download-model.sh ggml-small.bin`.
 Existing model files and settings survive reinstalls. No automatic TCC reset runs
 on build, install, uninstall or launch. Rebuilding an ad-hoc-signed engine can
 require a new permission grant; use a consistent certificate-backed identity for

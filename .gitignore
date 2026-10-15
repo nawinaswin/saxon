@@ -57,3 +57,6 @@ models/*.tiktoken
 .build/
 __pycache__/
 *.pyc
+
+# Project-local persistent development state (never build-cleaned)
+.local/

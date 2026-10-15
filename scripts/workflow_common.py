@@ -36,6 +36,19 @@ class Layout:
         self.runtime = Path(f"/tmp/saxon-{os.getuid()}-{suffix}")
         self.socket = self.runtime / "daemon.sock"
         self.cli = self.home / "bin" / ("saxdictationctl-dev" if profile == "dev" else "saxdictationctl")
+        self.project_local = home is None and profile == "dev"
+        if self.project_local:
+            self.local = REPO / ".local" / "dev"
+            self.app = self.artifact
+            self.data = self.local / "data"
+            self.cache = self.local / "cache"
+            self.logs = self.local / "logs"
+            self.config = self.data / "config.json"
+            self.runtime = self.local / "run"
+            self.socket = self.runtime / "daemon.sock"
+            self.plist = self.runtime / "run.plist"
+            self.cli = REPO / "scripts/dev-ctl"
+
 
     @staticmethod
     def engine(app):
@@ -46,8 +59,12 @@ class Layout:
         return cls.engine(app) / "Contents/MacOS" / name
 
     def env(self):
-        return dict(os.environ, SAXDICTATIOND_SOCKET=str(self.socket),
+        env = dict(os.environ, SAXDICTATIOND_SOCKET=str(self.socket),
                     SAXON_VOZ_CACHE_ROOT=str(self.data / "models/voz"))
+        if self.project_local:
+            env["SAXON_PREFERENCES_FILE"] = str(self.data / "preferences.plist")
+            env["TMPDIR"] = str(self.cache) + "/"
+        return env
 
 
 def run(args, **kwargs):

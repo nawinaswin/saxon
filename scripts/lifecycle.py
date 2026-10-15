@@ -184,7 +184,9 @@ def launch_agent(layout, app=None, persistent=True):
         "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 3,
         "ProcessType": "Interactive", "AssociatedBundleIdentifiers": [layout.bundle_id, layout.engine_id],
         "StandardOutPath": str(layout.logs / "daemon.log"), "StandardErrorPath": str(layout.logs / "daemon.log"),
-        "EnvironmentVariables": {"SAXON_VOZ_CACHE_ROOT": str(layout.data / "models/voz"),
+        "EnvironmentVariables": {"SAXDICTATIOND_SOCKET": str(layout.socket),
+                                 "TMPDIR": str(layout.cache) + "/",
+                                 "SAXON_VOZ_CACHE_ROOT": str(layout.data / "models/voz"),
                                  "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")},
     })
     write_plist(plist, values)
@@ -238,13 +240,44 @@ def owned_cli(layout):
     return "Identifier=saxdictationctl\n" in identifier
 
 
+def code_identity(path):
+    result = run(["codesign", "-d", "--verbose=4", "-r-", path], capture_output=True, text=True)
+    lines = (result.stdout + result.stderr).splitlines()
+    cdhash = next((line.split("=", 1)[1] for line in lines if line.startswith("CDHash=")), None)
+    requirement = next((line.lstrip("# ") for line in lines if "designated =>" in line), None)
+    if not cdhash or not requirement: raise RuntimeError(f"Cannot read code identity: {path}")
+    return {"cdhash": cdhash, "requirement": requirement}
+
+
+def unregister_build_copies(layout):
+    # Registration is path-scoped, unlike TCC. Keep compiler/staging copies out
+    # of app lookup after installing the canonical bundle; never reset grants.
+    raw = layout.build / "xcode/Build/Products" / layout.configuration / "Saxon.app"
+    for app in (layout.artifact, raw):
+        register(layout.engine(app), remove=True)
+        register(app, remove=True)
+
+
 def install(layout, manage_launchd=True):
+    if layout.project_local: raise RuntimeError("Project-local development does not install; use make run")
     validate_bundle(layout, layout.artifact)
     check_idle(layout)
     if layout.app.exists():
         info = plistlib.loads((layout.app / "Contents/Info.plist").read_bytes())
         if info.get("CFBundleIdentifier") != layout.bundle_id:
             raise RuntimeError(f"Refusing to replace an unrelated application: {layout.app}")
+    previous_engine = None
+    if layout.engine(layout.app).exists():
+        try: previous_engine = code_identity(layout.engine(layout.app))
+        except (OSError, RuntimeError, subprocess.CalledProcessError): pass
+    next_engine = code_identity(layout.engine(layout.artifact))
+    unchanged = False
+    if layout.app.exists():
+        try:
+            validate_bundle(layout, layout.app)
+            unchanged = code_identity(layout.app)["cdhash"] == code_identity(layout.artifact)["cdhash"]
+        except (OSError, RuntimeError, subprocess.CalledProcessError):
+            pass  # A damaged installation must be replaced, not reused.
     expected_cli = layout.executable(layout.app, "saxdictationctl")
     if (layout.cli.exists() or layout.cli.is_symlink()) and not owned_cli(layout):
         raise RuntimeError(f"Refusing to replace unrelated executable or symlink: {layout.cli}")
@@ -253,8 +286,9 @@ def install(layout, manage_launchd=True):
     backup = layout.app.with_name("." + layout.name + ".previous.app")
     remove_owned(stage, stage.parent)
     if backup.exists(): raise RuntimeError(f"Previous rollback bundle exists: {backup}; inspect before retrying")
-    shutil.copytree(layout.artifact, stage)
-    validate_bundle(layout, stage)
+    if not unchanged:
+        shutil.copytree(layout.artifact, stage)
+        validate_bundle(layout, stage)
     old_config = layout.config.read_bytes() if layout.config.exists() else None
     old_plist = layout.plist.read_bytes() if layout.plist.exists() else None
     old_jobs = []
@@ -265,11 +299,13 @@ def install(layout, manage_launchd=True):
                     if job_loaded(label) and (layout.plist.parent / (label + ".plist")).exists()]
     stop(layout, manage_launchd)
     stop_legacy(layout, manage_launchd)
-    if layout.app.exists(): layout.app.rename(backup)
-    stage.rename(layout.app)
+    if not unchanged:
+        if layout.app.exists(): layout.app.rename(backup)
+        stage.rename(layout.app)
     try:
         migrate(layout)
         if manage_launchd:
+            unregister_build_copies(layout)
             register(layout.app)
             register(layout.engine(layout.app))
             launch_agent(layout)
@@ -283,8 +319,9 @@ def install(layout, manage_launchd=True):
         if manage_launchd:
             register(layout.engine(layout.app), remove=True)
             register(layout.app, remove=True)
-        remove_owned(layout.app, layout.app.parent)
-        if backup.exists(): backup.rename(layout.app)
+        if not unchanged:
+            remove_owned(layout.app, layout.app.parent)
+            if backup.exists(): backup.rename(layout.app)
         if manage_launchd and layout.app.exists():
             register(layout.app)
             register(layout.engine(layout.app))
@@ -298,6 +335,13 @@ def install(layout, manage_launchd=True):
     remove_owned(backup, backup.parent)
     cleanup_legacy(layout, manage_launchd)
     print(f"Installed {layout.app}; persistent data retained in {layout.data}")
+    print("Bundle unchanged; existing executable files retained." if unchanged else "Application bundle updated.")
+    if previous_engine and previous_engine["requirement"] != next_engine["requirement"]:
+        print("Engine permission identity changed. An old checked permission entry may not authorize this build.")
+    elif previous_engine:
+        print("Engine permission identity unchanged; no permission reset performed.")
+    print(f"Typing permission owner: {layout.engine(layout.app)} ({layout.engine_id})")
+    print(f"CLI shortcut (symlink, not another installation): {layout.cli}")
 
 
 def uninstall(layout, manage_launchd=True):
@@ -385,6 +429,9 @@ def diagnose(layout):
                       "configuration": str(layout.config), "logs": str(layout.logs), "socket": str(layout.socket)}, indent=2))
     for app in (active_app, layout.engine(active_app)):
         if app.exists(): run(["codesign", "-d", "-r-", app])
+    print("Installed application:", layout.app, "present=" + str(layout.app.exists()))
+    print("Build artifact (not an extra installation):", layout.artifact)
+    print("CLI symlink:", layout.cli, "->", layout.cli.resolve())
     try:
         print(json.dumps(request(layout, "get_input_injection"), indent=2))
         status = request(layout, "status")
@@ -400,7 +447,11 @@ def main():
     parser.add_argument("--component", choices=["app", "daemon", "voz"], default="app")
     parser.add_argument("--service", default=os.environ.get("SERVICE") or "Accessibility", choices=["Accessibility", "Microphone", "ScreenCapture", "AppleEvents"])
     args = parser.parse_args()
+    if args.command == "install":
+        raise RuntimeError("Installation is paused; use make all and make run")
     layout = Layout(args.profile)
+    if layout.project_local and args.command in ("uninstall", "purge", "reset-dev"):
+        raise RuntimeError("Project development has no installation. make clean removes builds; .local contains persistent data and is retained.")
     secure_directory(layout.runtime)
     with open(layout.runtime / "workflow.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

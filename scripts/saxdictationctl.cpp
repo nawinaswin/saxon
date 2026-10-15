@@ -8,6 +8,7 @@
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <stdexcept>
@@ -110,8 +111,7 @@ std::string send_command(const std::string& request) {
     }
 }
 
-void paste_text(const std::string& text) {
-    if (text.empty()) return;
+void copy_text(const std::string& text) {
     int pipefd[2];
     if (pipe(pipefd) < 0) throw std::runtime_error("cannot create clipboard pipe");
     pid_t pid = fork();
@@ -138,8 +138,28 @@ void paste_text(const std::string& text) {
     if (waited < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         throw std::runtime_error("pbcopy failed");
     }
-    if (std::system("/usr/bin/osascript -e 'tell application \"System Events\" to keystroke \"v\" using command down' > /dev/null 2>&1") != 0) {
-        throw std::runtime_error("text copied, but paste failed; check Accessibility permission");
+}
+
+void paste_text(const std::string& text,
+                const std::function<void(const std::string&)>& copy = copy_text,
+                const std::function<std::string(const std::string&)>& send = send_command) {
+    if (text.empty()) return;
+    copy(text);
+    // The daemon owns the Accessibility grant. Ask that same process to paste
+    // after pbcopy has finished, including when Karabiner launches this client.
+    try {
+        auto fields = JsonReader(send(R"({"command":"paste_clipboard"})")).object();
+        auto ok = fields.find("ok");
+        if (ok == fields.end() || ok->second.type != JsonValue::Boolean) {
+            throw std::runtime_error("daemon paste response is missing a boolean ok field");
+        }
+        if (!ok->second.boolean) {
+            auto message = fields.find("message");
+            throw std::runtime_error(message != fields.end() && message->second.type == JsonValue::String
+                ? message->second.text : "daemon refused the paste shortcut");
+        }
+    } catch (const std::exception& error) {
+        throw std::runtime_error("text copied, but automatic paste failed: " + std::string(error.what()));
     }
 }
 

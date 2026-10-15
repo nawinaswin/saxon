@@ -124,6 +124,7 @@ def lifecycle_tests(profile, report_dir, gui=False):
             assert lifecycle.request(layout, "set_retention", {"mode": "count", "count": 123, "retain_audio": True})["ok"]
             config_after = layout.config.read_bytes()
             engine_before = digest(layout.executable(layout.app))
+            engine_inode = layout.executable(layout.app).stat().st_ino
             lifecycle.stop(layout, manage_launchd=False)
             process.wait(timeout=10)
             assert not layout.socket.exists()
@@ -133,6 +134,7 @@ def lifecycle_tests(profile, report_dir, gui=False):
             assert layout.config.read_bytes() == config_after
             assert layout.cli.is_symlink()
             assert digest(layout.executable(layout.app)) == engine_before
+            assert layout.executable(layout.app).stat().st_ino == engine_inode, "Unchanged reinstall replaced the signed executable"
             process = lifecycle.launch_daemon(layout, layout.app)
             assert lifecycle.request(layout, "get_input_injection")["injection"]["available"] == verdict
             checks(layout)

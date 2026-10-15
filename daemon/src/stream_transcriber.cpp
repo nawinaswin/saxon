@@ -1,45 +1,80 @@
 #include "stream_transcriber.h"
-
 #include "text_injector.h"
 
 #include <algorithm>
-#include <limits>
+#include <cctype>
+#include <numeric>
+#include <stdexcept>
 
 namespace saxon {
+namespace {
+struct Word {
+    std::string key;
+    size_t end;
+};
 
-std::string newlyCommittedText(const std::string& typed, const std::string& hypothesis) {
-    // Whisper prefixes every segment with a space, while `typed` starts with
-    // whatever the user was already writing. Comparing the two directly would be
-    // off by one from the very first character, so the hypothesis is aligned with
-    // its leading whitespace removed.
-    std::string stable = hypothesis;
-    size_t start = stable.find_first_not_of(" \t");
+std::string trim(std::string text) {
+    const auto start = text.find_first_not_of(" \t\r\n");
     if (start == std::string::npos) return {};
-    stable.erase(0, start);
+    text.erase(0, start);
+    text.erase(text.find_last_not_of(" \t\r\n") + 1);
+    return text;
+}
 
-    size_t shared = 0;
-    size_t limit = std::min(typed.size(), stable.size());
-    while (shared < limit && typed[shared] == stable[shared]) ++shared;
-    if (stable.size() <= shared) return {};
-
-    std::string delta = stable.substr(shared);
-    // Both sides then usually carry a space at the join, because whisper spaced
-    // its segment and the text already typed ends where that space belongs. Left
-    // alone that is a double space in the user's document at every segment
-    // boundary.
-    if (!delta.empty() && delta.front() == ' ' && !typed.empty() &&
-        (typed.back() == ' ' || typed.back() == '\n')) {
-        delta.erase(0, 1);
+std::vector<Word> words(const std::string& text) {
+    std::vector<Word> result;
+    size_t i = 0;
+    while (i < text.size()) {
+        while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i]))) ++i;
+        const size_t start = i;
+        while (i < text.size() && !std::isspace(static_cast<unsigned char>(text[i]))) ++i;
+        if (i == start) break;
+        std::string key;
+        for (size_t j = start; j < i; ++j) {
+            const auto c = static_cast<unsigned char>(text[j]);
+            if (!std::ispunct(c)) key += static_cast<char>(std::tolower(c));
+        }
+        result.push_back({key, i});
     }
-    return delta;
+    return result;
+}
+}
+
+std::string newlyCommittedText(const std::string& previous, const std::string& hypothesis,
+                               bool sliding_window) {
+    const std::string current = trim(hypothesis);
+    if (current.empty()) return {};
+    if (previous.empty()) return current;
+    if (current.compare(0, previous.size(), previous) == 0) return current.substr(previous.size());
+    if (!sliding_window && previous.compare(0, current.size(), current) == 0) return {};
+
+    const auto old_words = words(previous);
+    const auto new_words = words(current);
+    // Align the previous hypothesis with a prefix of the new one. Substitutions
+    // are revisions of text already delivered, not permission to type it twice.
+    // A sliding window may drop old leading words at no cost. Positive match
+    // scores retain a substantial overlap instead of preferring an empty match.
+    std::vector<int> row(new_words.size() + 1), next(row.size());
+    for (size_t j = 0; j < row.size(); ++j) row[j] = -2 * static_cast<int>(j);
+    for (size_t i = 1; i <= old_words.size(); ++i) {
+        next[0] = sliding_window ? 0 : -2 * static_cast<int>(i);
+        for (size_t j = 1; j < row.size(); ++j) {
+            const bool match = old_words[i - 1].key == new_words[j - 1].key;
+            next[j] = std::max({row[j - 1] + (match ? 3 : -2), row[j] - 2, next[j - 1] - 2});
+        }
+        row.swap(next);
+    }
+    size_t boundary = 0;
+    for (size_t j = 1; j < row.size(); ++j) {
+        if (row[j] >= row[boundary]) boundary = j;
+    }
+    if (!boundary || (sliding_window && row[boundary] <= 0)) return {};
+    return current.substr(new_words[boundary - 1].end);
 }
 
 StreamTranscriber::StreamTranscriber(WhisperEngine& engine, AudioCapture& capture)
     : engine_(engine), capture_(capture) {}
-
-StreamTranscriber::~StreamTranscriber() {
-    stop();
-}
+StreamTranscriber::~StreamTranscriber() { stop(); }
 
 bool StreamTranscriber::start(const WhisperConfig& whisper, const OutputModeConfig& output,
                               int sample_rate, std::string* error) {
@@ -47,57 +82,47 @@ bool StreamTranscriber::start(const WhisperConfig& whisper, const OutputModeConf
         if (error) *error = "A stream is already running";
         return false;
     }
-
-    // Checked before anything starts, so the failure names the missing permission
-    // instead of looking like whisper silently producing nothing.
     std::string reason;
     if (!TextInjector::isAvailable(&reason)) {
         if (error) *error = reason;
         return false;
     }
-
     if (output.output_mode != "stream") {
         if (error) *error = "Streaming is not selected as the output mode";
         return false;
     }
-
     const int rate = sample_rate > 0 ? sample_rate : 16000;
-    if (!engine_.startStreaming(rate, whisper.language, whisper.temperature,
-                                whisper.max_tokens)) {
-        if (error) {
-            *error = engine_.isLoaded()
-                ? "Streaming could not start on this model"
-                : "Streaming needs a model that is loaded";
-        }
+    if (!engine_.startStreaming(rate, whisper.language, whisper.temperature, whisper.max_tokens)) {
+        if (error) *error = "Whisper streaming needs a loaded model and 16000 Hz audio";
         return false;
     }
-
     {
         std::lock_guard<std::mutex> lock(mutex_);
         typed_.clear();
+        hypothesis_.clear();
+        window_start_ms_ = 0;
         last_error_.clear();
         next_sample_offset_ = 0;
         sample_rate_ = rate;
-        chunk_samples_ = rate * output.stream_chunk_ms / 1000;
-        if (chunk_samples_ < rate / 5) chunk_samples_ = rate / 5;
-        commit_ms_ = std::max(0, output.stream_commit_ms);
+        chunk_samples_ = rate * std::clamp(output.stream_chunk_ms, 200, 5000) / 1000;
     }
     passes_.store(0);
     stopping_.store(false);
     streaming_.store(true);
-
-    thread_ = std::thread(&StreamTranscriber::run, this);
+    try { thread_ = std::thread(&StreamTranscriber::run, this); }
+    catch (...) { stop(); throw; }
     return true;
 }
 
+void StreamTranscriber::requestStop() { stopping_.store(true); }
+void StreamTranscriber::stopPumping() {
+    requestStop();
+    if (thread_.joinable()) thread_.join();
+}
 void StreamTranscriber::stop() {
-    stopping_.store(true);
-    wake_.notify_all();
-    if (thread_.joinable()) {
-        thread_.join();
-    }
-    streaming_.store(false);
+    stopPumping();
     engine_.stopStreaming();
+    streaming_.store(false);
 }
 
 StreamPass StreamTranscriber::pump(bool final_pass) {
@@ -105,76 +130,71 @@ StreamPass StreamTranscriber::pump(bool final_pass) {
 }
 
 StreamPass StreamTranscriber::pump(const std::vector<int16_t>& samples, bool final_pass) {
-    StreamPass result;
-    if (!engine_.isStreaming()) return result;
-
     std::lock_guard<std::mutex> lock(mutex_);
-
-    std::vector<StreamSegment> segments =
-        engine_.pumpStreaming(samples.data(), samples.size(), final_pass);
-    next_sample_offset_ = samples.size();
-
-    if (segments.empty()) {
-        result.total = typed_;
-        return result;
-    }
-
-    // A segment has to sit this far behind the newest audio before its words
-    // count as settled. Whatever the model still has context to revise stays out
-    // until a later pass. The final pass commits everything, because no later pass
-    // is coming to change it.
-    int64_t horizon_ms = final_pass
-        ? std::numeric_limits<int64_t>::max()
-        : static_cast<int64_t>(samples.size()) * 1000 / sample_rate_ - commit_ms_;
-
-    std::string hypothesis;
-    for (const StreamSegment& segment : segments) {
-        if (segment.end_ms > horizon_ms) break;
-        hypothesis += segment.text;
-    }
-
-    std::string delta = newlyCommittedText(typed_, hypothesis);
-    if (delta.empty()) {
-        result.total = typed_;
-        return result;
-    }
-
-    std::string injection_error;
-    bool injected = TextInjector::typeText(delta, &injection_error);
-    if (!injected) {
-        // The text still counts as typed: it was produced, and leaving it out
-        // would make the next pass retype it, which is worse than one gap.
-        last_error_ = injection_error;
-        result.error = injection_error;
-    }
-    typed_ += delta;
-    result.delta = delta;
+    StreamPass result;
     result.total = typed_;
-    result.injected = injected;
+    if (!last_error_.empty()) { result.error = last_error_; return result; }
+    if (!engine_.isStreaming() || samples.empty()) return result;
+    try {
+        // Drain backlog in overlapping windows too, so a slow decoder or F5
+        // release cannot silently skip audio older than the latest window.
+        const size_t stride = static_cast<size_t>(sample_rate_) * WhisperEngine::kStreamWindowMs / 2000;
+        size_t consumed = std::min(next_sample_offset_, samples.size());
+        do {
+            const size_t end = std::min(samples.size(), consumed + stride);
+            const bool last = final_pass && end == samples.size();
+            auto segments = engine_.pumpStreaming(samples.data(), end, last);
+            ++passes_;
+            next_sample_offset_ = end;
+            consumed = end;
+            std::string hypothesis;
+            for (const auto& segment : segments) hypothesis += segment.text;
+            hypothesis = trim(hypothesis);
+            // Short windows often acquire provisional sentence punctuation.
+            // Deliver words immediately; keep that punctuation when it becomes
+            // internal to a longer hypothesis, or at the final pass.
+            if (!last) {
+                while (!hypothesis.empty() && std::string(".,!?;: ").find(hypothesis.back()) != std::string::npos)
+                    hypothesis.pop_back();
+            }
+            if (!hypothesis.empty()) {
+                const int64_t window_start = segments.front().window_start_ms;
+                const auto delta = newlyCommittedText(hypothesis_, hypothesis, window_start > window_start_ms_);
+                if (!delta.empty()) {
+                    std::string error;
+                    if (!TextInjector::typeText(delta, &error))
+                        throw std::runtime_error(error.empty() ? "The typing shortcut could not be sent" : error);
+                    typed_ += delta;
+                    result.delta += delta;
+                    result.injected = true;
+                    hypothesis_ = hypothesis;
+                    window_start_ms_ = window_start;
+                }
+            }
+        } while (consumed < samples.size());
+    } catch (const std::exception& error) {
+        last_error_ = error.what();
+        result.error = last_error_;
+        requestStop();
+    }
+    result.total = typed_;
     return result;
 }
 
 void StreamTranscriber::run() {
     while (!stopping_.load()) {
-        size_t target = 0;
+        size_t target;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             target = next_sample_offset_ + static_cast<size_t>(chunk_samples_);
         }
-
-        // Woken either by enough audio arriving or by the timeout, so a device
-        // that stops delivering cannot pin this thread open.
-        capture_.waitForSampleCount(target, std::chrono::milliseconds(250));
+        capture_.waitForSampleCount(target, std::chrono::milliseconds(100));
         if (stopping_.load()) break;
-
-        size_t available = capture_.capturedSampleCount();
-        if (available == 0) break;
-        // Still short of a full chunk but the device is alive, so wait for the
-        // rest rather than decoding a fragment.
+        const size_t available = capture_.capturedSampleCount();
         if (available < target && capture_.isCapturing()) continue;
-
+        if (!available) break;
         pump(false);
-        passes_.fetch_add(1);
+        if (!capture_.isCapturing()) break;
     }
 }
 
@@ -182,10 +202,8 @@ std::string StreamTranscriber::typedText() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return typed_;
 }
-
 std::string StreamTranscriber::lastError() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return last_error_;
 }
-
 }

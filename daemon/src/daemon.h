@@ -102,6 +102,7 @@ private:
     std::atomic<bool> should_shutdown_{false};
     std::atomic<bool> downloading_voz_{false};
     std::mutex model_operation_mutex_;
+    std::mutex recording_operation_mutex_;
     mutable std::mutex config_mutex_;
     std::mutex capture_log_mutex_;
     uint64_t logged_capture_session_ = 0;

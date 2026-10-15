@@ -27,6 +27,7 @@ set(DAEMON_SOURCES
     src/whisper_engine.cpp
     src/stream_transcriber.cpp
     src/text_injector.cpp
+    src/clipboard_paste.cpp
     src/microphone_permission.cpp
     src/model_manager.cpp
     src/transcription_store.cpp
@@ -150,6 +151,13 @@ if(BUILD_TESTS)
     add_executable(test_stream_transcription tests/test_stream_transcription.cpp)
     target_link_libraries(test_stream_transcription PRIVATE saxdictationd_lib)
     add_test(NAME test_stream_transcription COMMAND test_stream_transcription)
+    set(SAXON_TEST_WHISPER_MODEL "" CACHE FILEPATH "Optional existing Whisper model for real streaming startup regression")
+    if(SAXON_TEST_WHISPER_MODEL)
+        if(NOT ENABLE_WHISPER OR NOT EXISTS "${SAXON_TEST_WHISPER_MODEL}")
+            message(FATAL_ERROR "SAXON_TEST_WHISPER_MODEL requires Whisper support and an existing model file")
+        endif()
+        add_test(NAME test_whisper_stream_startup COMMAND test_stream_transcription --model "${SAXON_TEST_WHISPER_MODEL}")
+    endif()
 
     add_executable(test_voz_engine tests/test_voz_engine.cpp)
     target_link_libraries(test_voz_engine PRIVATE saxdictationd_lib)

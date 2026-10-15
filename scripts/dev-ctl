@@ -1,0 +1,9 @@
+#!/usr/bin/env python3
+"""Control only this checkout's development daemon, including from Karabiner."""
+import os
+from workflow_common import Layout
+layout = Layout('dev')
+# The client delegates event posting to the engine. Running the build product
+# lets CLI fixes take effect without repackaging the already-authorized engine.
+os.execve(layout.build / 'daemon/saxdictationctl',
+          ['saxdictationctl', *__import__('sys').argv[1:]], layout.env())

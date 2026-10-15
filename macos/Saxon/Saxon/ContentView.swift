@@ -160,7 +160,8 @@ struct ContentView: View {
                 Button {
                     Task { await appState.requestInputInjection() }
                 } label: {
-                    Label("Allow typing as you go", systemImage: "lock.fill")
+                    Label(appState.pasteAfterCopy ? "Allow auto-paste and typing" : "Allow typing as you go",
+                          systemImage: "lock.fill")
                         .font(.caption)
                 }
                 .buttonStyle(.link)

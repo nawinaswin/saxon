@@ -4,15 +4,13 @@
 
 namespace saxon {
 
-// Types text straight into whichever application is in the foreground, using
-// Quartz's Unicode keyboard events.
+// Types text into the foreground application with Quartz Unicode events and
+// sends a Paste shortcut for completed text already on the pasteboard.
 //
-// This is deliberately not built on the clipboard. The clipboard path waits for
-// a complete transcription and pastes it, which is exactly right when there is
-// one finished block of text. Streaming has to place characters as they are
-// recognised, repeatedly and into a document the user is still editing, and a
-// shared clipboard cannot do that: each paste would replace what the user had
-// pasted before and clobber their undo history.
+// Streaming typing is deliberately not built on the clipboard. That path has to
+// place characters as they are recognised, repeatedly and into a document the
+// user is still editing; a shared clipboard would replace previous text and
+// clobber undo history.
 class TextInjector {
 public:
     struct PermissionStatus {
@@ -40,6 +38,10 @@ public:
     // being reconstructed from physical keycodes on the current layout. Returns
     // false and fills `error` when the events could not be posted.
     static bool typeText(const std::string& text, std::string* error = nullptr);
+
+    // Send the system Paste shortcut to whichever application is focused. The
+    // caller must put the desired text on the general pasteboard first.
+    static bool pasteClipboard(std::string* error = nullptr);
 
     // Characters a single keyboard event can carry. macOS accepts a short string
     // per event, so longer text is split across several events rather than

@@ -231,7 +231,27 @@ void testInjectionPermissionIsReported() {
 
 } // namespace
 
-int main() {
+int main(int argc, char* argv[]) {
+    if (argc == 3 && std::string(argv[1]) == "--model") {
+        // Exercise real decoder allocation/ownership without microphone access
+        // or event injection. This caught the null dereference after release().
+        saxon::WhisperEngine engine;
+        assert(engine.loadModel(argv[2]));
+        assert(engine.startStreaming(16000));
+        assert(engine.isStreaming());
+        assert(!engine.startStreaming(16000));
+        engine.stopStreaming();
+        engine.stopStreaming();
+        assert(!engine.isStreaming());
+        assert(engine.startStreaming(0));
+        assert(engine.isStreaming());
+        assert(engine.unloadModel());
+        assert(!engine.isStreaming());
+        assert(!engine.startStreaming(16000));
+        std::cout << "Real Whisper streaming startup/restart/unload regression passed\n";
+        return 0;
+    }
+    assert(argc == 1);
     testFirstPassTypesEverything();
     testNothingNewProducesNothing();
     testOnlyTheExtensionIsTyped();

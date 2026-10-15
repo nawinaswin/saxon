@@ -131,20 +131,36 @@ struct SettingsView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            // Accessibility is the only thing standing between streaming mode and
-            // silence, so it is reported here rather than discovered by nothing
-            // appearing at the next dictation.
+            Toggle("Paste automatically after copying", isOn: $appState.pasteAfterCopy)
+            Text(pasteAfterCopyExplanation)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            // Missing Accessibility access blocks streaming and automatic paste,
+            // so show the grant beside these choices instead of discovering the
+            // limitation only after dictation.
             injectionPermissionRow
         } header: {
             Text("Dictation Output")
         }
     }
 
+    private var pasteAfterCopyExplanation: String {
+        if appState.outputMode == .stream {
+            return "This setting applies when Deliver is set to Copy When Done."
+        }
+        if appState.pasteAfterCopy {
+            return "Sends ⌘V to the focused app after the transcript is copied. If no text field is focused, the app may ignore it. Requires the permission below."
+        }
+        return "Leaves the transcript on the clipboard for you to paste with ⌘V."
+    }
+
     @ViewBuilder
     private var injectionPermissionRow: some View {
         if appState.injectionStatus?.available == false {
             VStack(alignment: .leading, spacing: 6) {
-                Label("macOS has not authorized the running Saxon daemon to type into other apps.",
+                Label("macOS has not authorized the running Saxon daemon to type or paste into other apps.",
                       systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.orange)
@@ -182,7 +198,7 @@ struct SettingsView: View {
                 }
                 .disabled(appState.isRecording || appState.hasPendingRecording ||
                           appState.transcriptionIsBusy || appState.isDownloadingVoz || appState.modelIsBusy)
-                Text("saxdictationd sends the keystrokes and needs this permission. The Voz helper (vozd) and pointer animation do not need it.")
+                Text("saxdictationd sends typing and paste shortcuts and needs this permission. The Voz helper (vozd) and pointer animation do not need it.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if let status = appState.injectionStatus, let authorization = status.authorization {
@@ -198,8 +214,8 @@ struct SettingsView: View {
                     .font(.caption)
                 }
             }
-        } else if appState.outputMode == .stream {
-            Label("Saxon can type into other apps.", systemImage: "checkmark.circle.fill")
+        } else if appState.needsTextInjectionPermission {
+            Label("Saxon can type into or paste into other apps.", systemImage: "checkmark.circle.fill")
                 .font(.caption)
                 .foregroundStyle(.green)
         }

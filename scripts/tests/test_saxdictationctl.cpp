@@ -57,6 +57,44 @@ int main() {
         }
         check(command({"stop"}).paste && command({"stop"}).quiet, "stop preserves paste");
         check(!command({"stop-recording"}).paste && !command({"stop-recording"}).quiet, "shell alias prints only");
+
+        // Hotkey delivery must use the daemon's grant, and must not paste a
+        // previous clipboard value if copying the new transcription fails.
+        std::vector<std::string> delivery;
+        auto copy = [&](const std::string& text) { delivery.push_back("copy:" + text); };
+        auto send = [&](const std::string& request) {
+            delivery.push_back(request);
+            return std::string(R"({"ok":true})");
+        };
+        paste_text("Hello café 😀", copy, send);
+        check(delivery == std::vector<std::string>{"copy:Hello café 😀", R"({"command":"paste_clipboard"})"},
+              "copy must finish before asking the daemon to paste");
+        delivery.clear();
+        paste_text("", copy, send);
+        check(delivery.empty(), "empty transcription must not paste the old clipboard");
+        rejects([&] {
+            paste_text("new text", [](const std::string&) { throw std::runtime_error("pbcopy failed"); }, send);
+        }, "copy failure must be reported");
+        check(delivery.empty(), "copy failure must not send a paste shortcut");
+        for (const char* response : {R"({"ok":false,"message":"Engine permission denied"})",
+                                     R"({"ok":"true"})", R"({})", "not JSON"}) {
+            delivery.clear();
+            std::string failure;
+            try {
+                paste_text("saved text", copy, [&](const std::string&) { return std::string(response); });
+            } catch (const std::runtime_error& error) { failure = error.what(); }
+            check(failure.find("text copied, but automatic paste failed:") == 0,
+                  "paste failure must preserve the successful copy and report failure");
+            check(delivery == std::vector<std::string>{"copy:saved text"}, "failed paste must not copy again");
+            if (std::string(response).find("Engine permission denied") != std::string::npos) {
+                check(failure.find("Engine permission denied") != std::string::npos, "daemon denial reason lost");
+            }
+        }
+        rejects([&] {
+            paste_text("saved text", copy, [](const std::string&) -> std::string {
+                throw std::runtime_error("daemon disconnected");
+            });
+        }, "paste transport failure must be reported");
         check(command({"history"}).request == R"({"command":"list_history","params":{"limit":50}})", "history default");
         check(command({"history", "00012"}).request == R"({"command":"list_history","params":{"limit":12}})", "history number normalization");
         check(command({"warm", "on"}).request == R"({"command":"set_warm_mode","params":{"enabled":true}})", "warm on");

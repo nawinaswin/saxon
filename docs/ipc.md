@@ -663,8 +663,8 @@ Read where finished text goes, and whether the daemon is allowed to type it.
 
 `mode` is `clipboard` or `stream`. `streaming` is true only while a stream is
 actually running, so a client can tell "set to stream" from "streaming right now".
-`injection` reports Accessibility access; `reason` is present only when
-`available` is false.
+`injection` reports Accessibility access for streaming text or automatic paste;
+`reason` is present only when `available` is false.
 
 ### set_output_mode
 
@@ -708,6 +708,24 @@ The injection object also includes optional diagnostic fields: `authorization`
 `accessibility_trusted`, and `event_posting_preflight`. `available` follows the
 live `IOHIDCheckAccess` event-posting verdict. The other two permission checks are
 diagnostic only because their results can remain cached in a running process.
+
+### paste_clipboard
+
+Send ⌘V to the currently focused application. The client must first put the
+text on the general pasteboard. This sends the shortcut even if no text field is
+focused; the receiving app decides whether it has a paste target. The command
+requires Accessibility permission and returns `input_injection_unavailable` if
+the daemon has not been authorized.
+
+**Request:**
+```json
+{"command": "paste_clipboard"}
+```
+
+**Response:**
+```json
+{"ok": true}
+```
 
 ### request_input_injection
 

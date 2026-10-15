@@ -5,6 +5,25 @@ Commands below use an installed release profile. For development use
 `com.saxon.dev.dictation` label. `make diagnose` defaults to development;
 use `make PROFILE=release diagnose` for your daily installation.
 
+## Whisper typing crashes before recording starts
+
+The 2026-10-09 fix corrects a null-pointer dereference in
+`WhisperEngine::startStreaming`: the temporary owner was read after transferring
+its state. This affected Whisper typing startup; Voz used a different path.
+launchd could restart the daemon immediately, making the connection error vanish.
+Build and reinstall the corrected release with `make PROFILE=release reinstall`.
+
+The real-model regression starts, stops, restarts and unloads Whisper without
+microphone capture or keyboard injection. To include it in the daemon tests,
+configure an existing model (no download is performed):
+
+```sh
+./scripts/build.sh -DSAXON_TEST_WHISPER_MODEL=/absolute/path/to/ggml-medium.bin
+ctest --test-dir build/dev/daemon --output-on-failure
+```
+
+Leave `SAXON_TEST_WHISPER_MODEL` empty to omit this model-dependent check.
+
 ## Start with the running process
 
 ```sh
@@ -181,6 +200,27 @@ complete transcript when the helper returned word metadata before its top-level
 order does not truncate the result. Rebuild and install the daemon to get this fix.
 
 With **Copy When Done**, the app copies the complete successful transcription to
-the clipboard and keeps it in History. Selecting Voz uses Voz even if a saved
-Whisper model remains visible in the Models tab; that selection is retained for
-switching back to Whisper.
+the clipboard and keeps it in History. **Paste automatically after copying** in
+General Settings sends ⌘V to the focused app after the copy; it needs the Saxon
+Engine's Accessibility permission. Without that permission, the text remains on
+the clipboard and Saxon reports the paste failure. Selecting Voz uses Voz even
+if a saved Whisper model remains visible in the Models tab; that selection is
+retained for switching back to Whisper.
+
+## Keyboard shortcut copies but does not paste
+
+The CLI's `stop` command copies the transcription, then asks the running daemon
+to send ⌘V through `paste_clipboard`. This uses the same engine Accessibility
+grant as the GUI. Older clients used AppleScript/System Events instead, so a
+granted engine could coexist with a failing hotkey paste. If manual ⌘V works but
+the hotkey does not, rebuild the client with:
+
+```sh
+cmake --build build/dev/daemon --target saxdictationctl
+```
+
+`scripts/dev-ctl` uses that development build product directly. A CLI-only fix
+therefore does not require replacing or re-signing the running engine app.
+`./scripts/dev-ctl permissions` checks the engine's current grant. If the daemon
+refuses the paste request, `stop` exits with an error and leaves the transcription
+on the clipboard for manual paste.

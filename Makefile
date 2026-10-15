@@ -31,7 +31,8 @@ run: all
 	@python3 scripts/lifecycle.py run --profile "$(PROFILE)"
 debug: all
 	@python3 scripts/lifecycle.py debug --profile "$(PROFILE)" --component "$(or $(COMPONENT),app)"
-install reinstall: all
-	@python3 scripts/lifecycle.py install --profile "$(PROFILE)"
+install reinstall:
+	@echo "Installation is paused. Use make all and make run from this project."
+	@exit 1
 uninstall purge clean reset-dev reset-permissions diagnose:
 	@python3 scripts/lifecycle.py $@ --profile "$(PROFILE)"

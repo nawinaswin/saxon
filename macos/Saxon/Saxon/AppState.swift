@@ -19,6 +19,9 @@ class AppState: ObservableObject {
             AnimatedMenuBarIcon.shared.setAnimationEnabled(menuBarAnimationEnabled)
         }
     }
+    @Published var pasteAfterCopy: Bool {
+        didSet { preferences.set(pasteAfterCopy, forKey: Self.pasteAfterCopyPreferenceKey) }
+    }
     // The model the user picked. This is a saved preference: it survives the app
     // quitting and does not imply the model is loaded.
     @Published var selectedModel = ""
@@ -82,6 +85,11 @@ class AppState: ObservableObject {
     /// daemon that cannot stream does anyway, so the control never shows a mode
     /// the daemon is not honouring.
     var outputMode: OutputMode { outputModeSettings?.outputMode ?? .clipboard }
+
+    /// Paste shortcuts and streamed typing both use the daemon's event injector.
+    var needsTextInjectionPermission: Bool {
+        pasteAfterCopy || outputMode == .stream
+    }
 
     /// Whether streaming can actually type: the mode has to be stream *and* the
     /// daemon has to be allowed to send keystrokes. Without both, choosing stream
@@ -197,6 +205,7 @@ class AppState: ObservableObject {
         self.copyTranscription = copyTranscription
         cursorAnimationEnabled = preferences.object(forKey: "cursorAnimationEnabled") as? Bool ?? true
         menuBarAnimationEnabled = preferences.object(forKey: "menuBarAnimationEnabled") as? Bool ?? true
+        pasteAfterCopy = preferences.object(forKey: Self.pasteAfterCopyPreferenceKey) as? Bool ?? true
         cursorOverlayManager.setEnabled(cursorAnimationEnabled)
         AnimatedMenuBarIcon.shared.setAnimationEnabled(menuBarAnimationEnabled)
         // The daemon's copy is authoritative, but painting the last known
@@ -211,6 +220,7 @@ class AppState: ObservableObject {
     }
 
     private static let selectedModelCacheKey = "selectedModel"
+    private static let pasteAfterCopyPreferenceKey = "pasteAfterCopy"
 
     func connect() async {
         guard !isConnecting else { return }
@@ -272,6 +282,7 @@ class AppState: ObservableObject {
     func transcribeRecording() async {
         guard canTranscribe else { return }
         let shouldCopy = outputMode == .clipboard
+        let shouldPaste = pasteAfterCopy
         isTranscribing = true
         synchronizeCursorOverlay()
         defer {
@@ -285,7 +296,17 @@ class AppState: ObservableObject {
             if shouldCopy, let text = response.transcription ?? response.text,
                !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 if copyTranscription(text) {
-                    showModelConfirmation("Transcription copied")
+                    if shouldPaste {
+                        if await sendOperation(.pasteClipboard) != nil {
+                            showModelConfirmation("Copied and ⌘V sent")
+                        } else {
+                            let reason = operationError ?? "The paste shortcut could not be sent."
+                            operationError = "Transcription copied, but automatic paste failed: \(reason)"
+                            showModelConfirmation("Transcription copied")
+                        }
+                    } else {
+                        showModelConfirmation("Transcription copied")
+                    }
                 } else {
                     operationError = "Transcription saved in History, but it could not be copied."
                 }

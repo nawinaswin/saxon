@@ -1,13 +1,46 @@
 import SwiftUI
 import AppKit
 
+// Project development preferences stay beside the local daemon configuration.
+final class ProjectPreferences: UserDefaults, @unchecked Sendable {
+    private let file: URL
+    private var values: [String: Any]
+    init(file: String) {
+        self.file = URL(fileURLWithPath: file)
+        values = (try? Data(contentsOf: self.file)).flatMap {
+            (try? PropertyListSerialization.propertyList(from: $0, format: nil)) as? [String: Any]
+        } ?? [:]
+        super.init(suiteName: "SaxonProjectInMemory")!
+    }
+    override func object(forKey key: String) -> Any? { values[key] }
+    override func string(forKey key: String) -> String? { values[key] as? String }
+    override func bool(forKey key: String) -> Bool { (values[key] as? NSNumber)?.boolValue ?? false }
+    override func integer(forKey key: String) -> Int { (values[key] as? NSNumber)?.intValue ?? 0 }
+    override func double(forKey key: String) -> Double { (values[key] as? NSNumber)?.doubleValue ?? 0 }
+    override func set(_ value: Any?, forKey key: String) {
+        willChangeValue(forKey: key)
+        values[key] = value
+        do {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = try PropertyListSerialization.data(fromPropertyList: values, format: .binary, options: 0)
+            try data.write(to: file, options: .atomic)
+        } catch { NSLog("Could not save project preferences: %@", error.localizedDescription) }
+        didChangeValue(forKey: key)
+        NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: self)
+    }
+    override func set(_ value: Bool, forKey key: String) { set(NSNumber(value: value) as Any, forKey: key) }
+    override func set(_ value: Int, forKey key: String) { set(NSNumber(value: value) as Any, forKey: key) }
+    override func set(_ value: Double, forKey key: String) { set(NSNumber(value: value) as Any, forKey: key) }
+    override func removeObject(forKey key: String) { set(nil, forKey: key) }
+}
+
 @main
 struct Saxon: App {
     @StateObject private var appState: AppState
 
     init() {
         let environment = ProcessInfo.processInfo.environment
-        let preferences = environment["SAXON_PREFERENCES_SUITE"].flatMap(UserDefaults.init(suiteName:)) ?? .standard
+        let preferences: UserDefaults = environment["SAXON_PREFERENCES_FILE"].map { ProjectPreferences(file: $0) } ?? environment["SAXON_PREFERENCES_SUITE"].flatMap(UserDefaults.init(suiteName:)) ?? .standard
         let smokeOutput = environment["SAXON_GUI_SMOKE_OUTPUT"]
         let state = AppState(startPolling: smokeOutput == nil, preferences: preferences)
         _appState = StateObject(wrappedValue: state)
