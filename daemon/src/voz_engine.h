@@ -2,6 +2,7 @@
 
 #include "audio_capture.h"
 #include "whisper_engine.h"
+#include "typing_queue.h"
 
 #include <atomic>
 #include <chrono>
@@ -129,7 +130,8 @@ private:
     int sample_rate_ = 16000;
     size_t chunk_samples_ = 16000;
     size_t next_sample_offset_ = 0;
-    std::string typed_;
+    std::string queued_text_;
+    TypingQueue typing_;
     std::string last_error_;
 
     std::atomic<int> next_id_{1};

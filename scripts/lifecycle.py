@@ -391,6 +391,17 @@ def clean(layout):
     print("Build products cleaned; dependency downloads and all user data retained.")
 
 
+def run_development_app(command, **kwargs):
+    # Quit/restart can terminate the GUI with SIGTERM. This is a normal end to
+    # a development session, not a failed build. Keep real failures visible.
+    result = subprocess.run([str(x) for x in command], **kwargs)
+    if result.returncode == -signal.SIGTERM:
+        print("Development session stopped.")
+    else:
+        result.check_returncode()
+    return result
+
+
 def run_development(layout, component=None):
     if layout.profile != "dev": raise RuntimeError("run/debug use PROFILE=dev; install the release profile for normal use")
     validate_bundle(layout, layout.artifact)
@@ -416,7 +427,7 @@ def run_development(layout, component=None):
             if component is None:
                 rotate_log(layout.logs / "app.log")
                 with open(layout.logs / "app.log", "ab") as log:
-                    run(command, env=layout.env(), stdout=log, stderr=log)
+                    run_development_app(command, env=layout.env(), stdout=log, stderr=log)
             else: run(command, env=layout.env())
     finally:
         bootout(layout.label)

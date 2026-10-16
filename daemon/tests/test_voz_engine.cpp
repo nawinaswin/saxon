@@ -52,6 +52,10 @@ int main(int argc, char** argv) {
                 live_bytes += std::cin.gcount();
             } else if (op == "live_finish") {
                 assert(live_bytes == 8000); // Final quarter-second of audio.
+                // Multiple updates arrive before paced delivery can finish.
+                // Repeated committed text must not queue duplicate letters.
+                std::cout << "{\"op\":\"live_update\",\"committed_text\":\"Tail\"}\n";
+                std::cout << "{\"op\":\"live_update\",\"committed_text\":\"Tail\"}\n";
                 std::cout << "{\"op\":\"live_update\",\"committed_text\":\"Tail included\"}\n";
                 std::cout << "{\"id\":" << id << ",\"op\":\"live_finish\",\"ok\":true}\n" << std::flush;
             }

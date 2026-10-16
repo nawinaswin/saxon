@@ -245,6 +245,8 @@ def main():
             results["isolated_launch_agent"] = "passed"
         else:
             if not args.gui:
+                run([sys.executable, REPO / "scripts/tests/test_lifecycle.py"])
+                results["development_exit_handling"] = "passed"
                 run(["ctest", "--test-dir", layout.build / "daemon", "--output-on-failure", "--no-tests=error", "--timeout", "30"])
                 results["cpp"] = "passed"
                 run([REPO / "scripts/test-app.sh"], env=dict(os.environ, PROFILE=args.profile))

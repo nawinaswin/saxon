@@ -27,6 +27,7 @@ set(DAEMON_SOURCES
     src/whisper_engine.cpp
     src/stream_transcriber.cpp
     src/text_injector.cpp
+    src/typing_queue.cpp
     src/clipboard_paste.cpp
     src/microphone_permission.cpp
     src/model_manager.cpp
@@ -151,12 +152,24 @@ if(BUILD_TESTS)
     add_executable(test_stream_transcription tests/test_stream_transcription.cpp)
     target_link_libraries(test_stream_transcription PRIVATE saxdictationd_lib)
     add_test(NAME test_stream_transcription COMMAND test_stream_transcription)
+    add_executable(test_typing_queue tests/test_typing_queue.cpp)
+    target_link_libraries(test_typing_queue PRIVATE saxdictationd_lib)
+    target_compile_options(test_typing_queue PRIVATE -UNDEBUG)
+    add_test(NAME test_typing_queue COMMAND test_typing_queue)
     set(SAXON_TEST_WHISPER_MODEL "" CACHE FILEPATH "Optional existing Whisper model for real streaming startup regression")
+    set(SAXON_TEST_WHISPER_AUDIO "" CACHE FILEPATH "Optional mono 16 kHz s16le speech fixture for real streaming regression")
     if(SAXON_TEST_WHISPER_MODEL)
         if(NOT ENABLE_WHISPER OR NOT EXISTS "${SAXON_TEST_WHISPER_MODEL}")
             message(FATAL_ERROR "SAXON_TEST_WHISPER_MODEL requires Whisper support and an existing model file")
         endif()
         add_test(NAME test_whisper_stream_startup COMMAND test_stream_transcription --model "${SAXON_TEST_WHISPER_MODEL}")
+        if(SAXON_TEST_WHISPER_AUDIO)
+            if(NOT EXISTS "${SAXON_TEST_WHISPER_AUDIO}")
+                message(FATAL_ERROR "SAXON_TEST_WHISPER_AUDIO must be an existing PCM fixture")
+            endif()
+            add_test(NAME test_whisper_stream_speech COMMAND test_stream_transcription
+                --model "${SAXON_TEST_WHISPER_MODEL}" --audio "${SAXON_TEST_WHISPER_AUDIO}")
+        endif()
     endif()
 
     add_executable(test_voz_engine tests/test_voz_engine.cpp)

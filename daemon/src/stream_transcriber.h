@@ -10,6 +10,7 @@
 #include "audio_capture.h"
 #include "config.h"
 #include "whisper_engine.h"
+#include "typing_queue.h"
 
 namespace saxon {
 
@@ -20,9 +21,10 @@ std::string newlyCommittedText(const std::string& previous, const std::string& h
                                bool sliding_window = false);
 
 struct StreamPass {
+    // Text accepted for paced delivery this pass; total is the delivered prefix.
     std::string delta;
     std::string total;
-    bool injected = false;
+    bool queued = false;
     std::string error;
 };
 
@@ -39,6 +41,7 @@ public:
     void stopPumping();
     // Release the decoder only after the final pass, or when cancelling.
     void stop();
+    // A final pass also waits for queued characters to finish typing.
     StreamPass pump(bool final_pass);
     StreamPass pump(const std::vector<int16_t>& samples, bool final_pass);
 
@@ -55,7 +58,8 @@ private:
     std::atomic<bool> streaming_{false};
     std::atomic<bool> stopping_{false};
     mutable std::mutex mutex_;
-    std::string typed_;
+    mutable std::mutex status_mutex_;
+    TypingQueue typing_;
     std::string hypothesis_;
     int64_t window_start_ms_ = 0;
     std::string last_error_;

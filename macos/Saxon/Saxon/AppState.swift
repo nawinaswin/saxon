@@ -41,6 +41,7 @@ class AppState: ObservableObject {
     @Published var modelStorage: ModelStorage?
     @Published var modelInventoryError: String?
     @Published var isRefreshingModels = false
+    private var modelsRefreshInProgress = false
     @Published var audioDevices: [AudioInputDevice] = []
     // Empty means "follow the system default", which is also the initial state.
     @Published var inputDevice = ""
@@ -559,7 +560,7 @@ class AppState: ObservableObject {
         do {
             let response = try await client.send(.getOutputMode)
             guard response.ok, revision == stateRevision else { return }
-            if let settings = response.output_mode { outputModeSettings = settings }
+            if let settings = response.output_mode, outputModeSettings != settings { outputModeSettings = settings }
             if let injection = response.injection { updateInjectionStatus(injection) }
         } catch {
             connectionError = error.localizedDescription
@@ -580,7 +581,7 @@ class AppState: ObservableObject {
             await loadOutputMode()
             return
         }
-        if let settings = response.output_mode { outputModeSettings = settings }
+        if let settings = response.output_mode, outputModeSettings != settings { outputModeSettings = settings }
         if let injection = response.injection { injectionStatus = injection }
     }
 
@@ -698,7 +699,7 @@ class AppState: ObservableObject {
         }
     }
 
-    private func refreshStatus() async -> Bool {
+    func refreshStatus() async -> Bool {
         let revision = stateRevision
         do {
             let response = try await client.send(.status)
@@ -724,9 +725,12 @@ class AppState: ObservableObject {
     }
 
     private func updateState(from response: IPCResponse) {
-        connectionError = nil
-        if let state = response.state { daemonState = DaemonState(rawValue: state) ?? .error }
-        if let model = response.model { loadedModel = model }
+        if connectionError != nil { connectionError = nil }
+        if let state = response.state {
+            let next = DaemonState(rawValue: state) ?? .error
+            if daemonState != next { daemonState = next }
+        }
+        if let model = response.model, loadedModel != model { loadedModel = model }
         // A daemon from before the selection existed reports only the loaded
         // model, so its loaded name stands in for the selection.
         if let selected = response.selected_model {
@@ -734,13 +738,13 @@ class AppState: ObservableObject {
         } else if let model = response.model, !model.isEmpty, response.selected_model == nil {
             cacheSelectedModel(model)
         }
-        if let state = response.model_state { modelState = ModelState(rawValue: state) ?? .unloaded }
-        if let warm = response.warm { warmMode = warm }
-        if let recording = response.recording { isRecording = recording }
-        if let pending = response.pending_recording { hasPendingRecording = pending }
-        if let samples = response.recorded_samples { recordedSamples = samples }
-        if let configured = response.cloud_configured { cloudConfigured = configured }
-        if let settings = response.output_mode { outputModeSettings = settings }
+        if let state = response.model_state, modelState != (ModelState(rawValue: state) ?? .unloaded) { modelState = ModelState(rawValue: state) ?? .unloaded }
+        if let warm = response.warm, warmMode != warm { warmMode = warm }
+        if let recording = response.recording, isRecording != recording { isRecording = recording }
+        if let pending = response.pending_recording, hasPendingRecording != pending { hasPendingRecording = pending }
+        if let samples = response.recorded_samples, recordedSamples != samples { recordedSamples = samples }
+        if let configured = response.cloud_configured, cloudConfigured != configured { cloudConfigured = configured }
+        if let settings = response.output_mode, outputModeSettings != settings { outputModeSettings = settings }
         if let injection = response.injection {
             updateInjectionStatus(injection)
         } else if let available = response.injection_available,
@@ -749,14 +753,23 @@ class AppState: ObservableObject {
         }
         if let engine = response.local_engine ?? response.engine,
            engine == "whisper" || engine == "voz" {
-            transcriptionEngine = engine
+            if transcriptionEngine != engine { transcriptionEngine = engine }
         }
-        if let voz = response.voz { vozStatus = voz }
+        if let voz = response.voz, vozStatus != voz { vozStatus = voz }
+        if let error = response.stream_error {
+            if !error.isEmpty {
+                operationErrorCode = "streaming_failed"
+                if operationError != error { operationError = error }
+            } else if operationErrorCode == "streaming_failed" {
+                operationErrorCode = nil
+                operationError = nil
+            }
+        }
         synchronizeCursorOverlay()
     }
 
     private func updateInjectionStatus(_ status: InjectionStatus) {
-        injectionStatus = status
+        if injectionStatus != status { injectionStatus = status }
         if status.available && operationErrorCode == "input_injection_unavailable" {
             operationError = nil
             operationErrorCode = nil
@@ -769,7 +782,7 @@ class AppState: ObservableObject {
         if connectionError != nil || daemonState == .error || daemonState == .stopped {
             cursorOverlayManager.hideOverlay()
             AnimatedMenuBarIcon.shared.setMode(.idle)
-        } else if isTranscribing || daemonState == .transcribing || modelState == .inference {
+        } else if isTranscribing || daemonState == .transcribing || (!isRecording && modelState == .inference) {
             cursorOverlayManager.showTranscribingOverlay()
             AnimatedMenuBarIcon.shared.setMode(.transcribing)
         } else if isRecording {
@@ -808,7 +821,7 @@ class AppState: ObservableObject {
                 do { try await Task.sleep(nanoseconds: 2_500_000_000) }
                 catch { return }
                 guard let self else { return }
-                await self.loadModels()
+                await self.loadModels(showProgress: false)
                 await self.loadHistory()
                 await self.loadOutputMode()
                 self.cursorOverlayManager.refreshAccessibility()
@@ -826,19 +839,23 @@ class AppState: ObservableObject {
         }
     }
 
-    func loadModels() async {
-        guard !isRefreshingModels else { return }
-        isRefreshingModels = true
-        defer { isRefreshingModels = false }
+    func loadModels(showProgress: Bool = true) async {
+        guard !modelsRefreshInProgress else { return }
+        modelsRefreshInProgress = true
+        if showProgress { isRefreshingModels = true }
+        defer {
+            modelsRefreshInProgress = false
+            if showProgress { isRefreshingModels = false }
+        }
         do {
             let response = try await client.send(.listModels)
             guard response.ok, let models = response.models else {
                 modelInventoryError = response.message ?? response.error ?? "The daemon did not return a model list."
                 return
             }
-            availableModels = models
-            modelStorage = response.storage
-            modelInventoryError = nil
+            if availableModels != models { availableModels = models }
+            if modelStorage != response.storage { modelStorage = response.storage }
+            if modelInventoryError != nil { modelInventoryError = nil }
         } catch {
             modelInventoryError = "Could not refresh models: \(error.localizedDescription)"
         }
@@ -848,8 +865,8 @@ class AppState: ObservableObject {
         do {
             let response = try await client.send(.listHistory(limit: historyLimit, offset: 0))
             guard response.ok else { return }
-            if let entries = response.entries { historyEntries = entries }
-            if let policy = response.retention { retention = policy }
+            if let entries = response.entries, historyEntries != entries { historyEntries = entries }
+            if let policy = response.retention, retention != policy { retention = policy }
         } catch {
             connectionError = error.localizedDescription
         }

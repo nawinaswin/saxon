@@ -210,7 +210,7 @@ bool VozEngine::startStreaming(int sample_rate, std::string* error) {
             if (error) *error = last_error_;
             return false;
         }
-        typed_.clear();
+        queued_text_.clear();
         last_error_.clear();
         next_sample_offset_ = 0;
         sample_rate_ = sample_rate > 0 ? sample_rate : 16000;
@@ -240,11 +240,13 @@ bool VozEngine::startStreaming(int sample_rate, std::string* error) {
         return false;
     }
 
+    if (!typing_.start(error)) return false;
     stopping_.store(false);
     streaming_.store(true);
     try {
         pump_thread_ = std::thread(&VozEngine::pumpLoop, this);
     } catch (const std::system_error& system_error) {
+        typing_.cancel();
         streaming_.store(false);
         std::lock_guard<std::mutex> lock(mutex_);
         last_error_ = "Failed to start the Voz pump thread: " +
@@ -282,10 +284,13 @@ void VozEngine::finishStreaming(const std::vector<int16_t>& recording) {
                           ? "The Voz live session did not finish"
                           : response.error;
     }
+    typing_.finish();
     streaming_.store(false);
 }
 
 void VozEngine::shutdown() {
+    streaming_.store(false);
+    typing_.cancel();
     monitor_stop_.store(true);
     monitor_cv_.notify_all();
     if (monitor_thread_.joinable()) monitor_thread_.join();
@@ -303,13 +308,12 @@ void VozEngine::shutdown() {
 }
 
 std::string VozEngine::typedText() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return typed_;
+    return typing_.typedText();
 }
 
 std::string VozEngine::lastError() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return last_error_;
+    return last_error_.empty() ? typing_.lastError() : last_error_;
 }
 
 bool VozEngine::ensureHelperLocked() {
@@ -585,23 +589,23 @@ void VozEngine::handleLine(const std::string& line) {
 }
 
 void VozEngine::handleLiveUpdate(const std::string& committed) {
-
+    if (!streaming_.load()) return;
     std::string typed;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        typed = typed_;
+        typed = queued_text_;
     }
     // The words Voz has settled on, diffed against what was
-    // already typed, so only the new tail reaches the user.
+    // already queued, so slow delivery cannot queue the same words twice.
     const std::string delta = newlyCommittedText(typed, committed);
     if (delta.empty()) return;
 
     std::string injection_error;
-    const bool injected = TextInjector::typeText(delta, &injection_error);
+    const bool queued = typing_.enqueue(delta, &injection_error);
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        typed_ += delta;
-        if (!injected) last_error_ = injection_error;
+        if (queued) queued_text_ += delta;
+        else last_error_ = injection_error;
     }
 }
 

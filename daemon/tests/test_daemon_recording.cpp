@@ -1,5 +1,7 @@
 #include "daemon.h"
 #include "whisper_engine.h"
+#include "text_injector.h"
+#include "stream_transcriber.h"
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -28,10 +30,18 @@ bool throw_inference = false;
 // Streaming knobs, so a test can decide whether a stream starts and what text it
 // hands over.
 bool allow_streaming = false;
-bool streaming = false;
+std::atomic<bool> streaming{false};
+bool fail_typing = false;
+bool fail_stream_decode = false;
+bool block_stream_decode = false;
+bool stream_entered = false;
+std::string typed_text;
+std::string live_hypothesis = " hello";
+std::string final_hypothesis = " hello world.";
+std::atomic<int> final_passes{0};
+std::vector<size_t> stream_sample_counts;
 int stream_passes = 0;
 std::string stream_language;
-std::vector<saxon::StreamSegment> stream_segments;
 std::atomic<int> inference_calls{0};
 std::atomic<size_t> inferred_samples{0};
 std::string executable;
@@ -46,6 +56,16 @@ void expectOk(const std::string& value) {
 }
 
 namespace saxon {
+bool TextInjector::isAvailable(std::string*) { return true; }
+TextInjector::PermissionStatus TextInjector::permissionStatus() { return {}; }
+void TextInjector::requestPermission() {}
+bool TextInjector::typeText(const std::string& text, std::string* error) {
+    std::lock_guard<std::mutex> lock(engine_mutex);
+    if (fail_typing) { if (error) *error = "test injection denied"; return false; }
+    typed_text += text;
+    engine_changed.notify_all();
+    return true;
+}
 // Substitute only inference. AudioCapture runs its actual subprocess lifecycle
 // against this executable's deterministic PCM mode, without opening a microphone.
 WhisperEngine::WhisperEngine() = default;
@@ -60,7 +80,7 @@ bool WhisperEngine::loadModel(const std::string& path, int threads) {
     loaded_ = true;
     return true;
 }
-bool WhisperEngine::unloadModel() { loaded_ = false; return true; }
+bool WhisperEngine::unloadModel() { assert(!streaming); loaded_ = false; return true; }
 bool WhisperEngine::isLoaded() const { return loaded_; }
 TranscriptionResult WhisperEngine::transcribe(const int16_t* samples, size_t count,
                                             int, const std::string& language, float, int) {
@@ -75,9 +95,8 @@ TranscriptionResult WhisperEngine::transcribe(const int16_t* samples, size_t cou
     return {"Test transcription", 1, language, !fail_inference, "test inference failure"};
 }
 
-// Streaming is simulated here so the daemon's routing can be exercised without
-// whisper.cpp. Segments are handed out in the order a test queues them, and the
-// stream can be made to refuse to start.
+// Simulate cumulative live/final hypotheses while running the actual capture,
+// stream worker, stop commands, history and model lifecycle.
 bool WhisperEngine::startStreaming(int sample_rate, const std::string& language,
                                    float temperature, int max_tokens) {
     std::unique_lock<std::mutex> lock(engine_mutex);
@@ -95,20 +114,16 @@ void WhisperEngine::stopStreaming() {
 std::vector<StreamSegment> WhisperEngine::pumpStreaming(const int16_t*, size_t count,
                                                         bool final_pass) {
     std::unique_lock<std::mutex> lock(engine_mutex);
+    assert(streaming && loaded_ && count > 0);
     ++stream_passes;
+    stream_sample_counts.push_back(count);
     inferred_samples = count;
-    if (stream_segments.empty()) return {};
-    // One queued segment per pass, which is enough for the daemon's routing to be
-    // observed without depending on how whisper times anything.
-    std::vector<StreamSegment> out;
-    if (final_pass) {
-        out = stream_segments;
-        stream_segments.clear();
-    } else if (stream_passes > 1) {
-        out.push_back(stream_segments.front());
-        stream_segments.erase(stream_segments.begin());
-    }
-    return out;
+    stream_entered = true;
+    engine_changed.notify_all();
+    engine_changed.wait(lock, [] { return !block_stream_decode; });
+    if (fail_stream_decode) throw std::runtime_error("test streaming decode failed");
+    if (final_pass) ++final_passes;
+    return {{final_pass ? final_hypothesis : live_hypothesis, 0, static_cast<int64_t>(count / 16), 0}};
 }
 size_t WhisperEngine::tailPaddingSamples(int sample_rate) {
     return static_cast<size_t>(sample_rate > 0 ? sample_rate : 16000) / 4;
@@ -119,19 +134,26 @@ struct Fixture {
     std::string directory;
     std::string config_path;
     saxon::Daemon daemon;
-    Fixture() {
+    Fixture(bool type_mode = false) {
+        allow_streaming = type_mode;
+        fail_typing = fail_stream_decode = block_stream_decode = stream_entered = false;
+        typed_text.clear();
+        final_passes = 0;
         char pattern[] = "/tmp/saxon-recording-test-XXXXXX";
         char* created = mkdtemp(pattern);
         assert(created);
         directory = created;
+        const auto capture_executable = type_mode ? directory + "/delayed-pcm" : executable;
+        if (type_mode) std::filesystem::create_symlink(executable, capture_executable);
         config_path = directory + "/config.json";
         std::ofstream config(config_path);
         // The fake FFmpeg stands in for a microphone, so capture is pinned to the
         // fallback backend rather than whatever this machine's audio unit opens.
         config << "{\"audio\":{\"backend\":\"ffmpeg\",\"ffmpeg_path\":\""
-               << executable
+               << capture_executable
                << "\"},\"database_path\":\"" << directory
-               << "/history.db\",\"model_dir\":\"" << directory << "\"}";
+               << "/history.db\",\"model_dir\":\"" << directory << "\",\"transcription\":{\"output_mode\":\""
+               << (type_mode ? "stream" : "clipboard") << "\",\"stream_chunk_ms\":200}}";
         config.close();
         // The daemon refuses to load a model whose file is absent, which is the
         // situation a real installation is in once a model is downloaded.
@@ -454,14 +476,150 @@ void test_inference_protects_pending_audio() {
     expectOk(inference.get());
 }
 
+void test_stream_types_live_and_flushes_on_f5_release() {
+    Fixture f(true);
+    expectOk(f.select("tiny"));
+    expectOk(f.call("start_recording"));
+    {
+        std::unique_lock<std::mutex> lock(engine_mutex);
+        assert(engine_changed.wait_for(lock, 3s, [] { return typed_text == "hello"; }));
+    }
+    assert(has(f.call("status"), "\"recording\":true"));
+    assert(has(f.select(""), "model_busy"));
+    assert(has(f.call("unload_model"), "model_busy"));
+    const auto stopped = f.call("stop_recording"); // F5-up's exact command.
+    expectOk(stopped);
+    assert(has(stopped, "\"delivery\":\"typed\""));
+    assert(typed_text == "hello world.");
+    assert(final_passes == 1 && !streaming);
+    assert(has(f.call("status"), "\"pending_recording\":false"));
+    assert(has(f.call("status"), "\"streaming\":false"));
+}
+
+void test_short_f5_press_decodes_before_teardown() {
+    Fixture f(true);
+    expectOk(f.load());
+    expectOk(f.call("start_recording"));
+    waitForAudio(f);
+    expectOk(f.call("stop_recording"));
+    assert(final_passes == 1 && typed_text == "hello world.");
+}
+
+void test_stream_failure_preserves_audio_and_reports_error() {
+    for (const bool decoder_failure : {false, true}) {
+        Fixture f(true);
+        fail_typing = !decoder_failure;
+        fail_stream_decode = decoder_failure;
+        expectOk(f.load());
+        expectOk(f.call("start_recording"));
+        waitForAudio(f);
+        const auto result = f.call("stop_recording");
+        assert(has(result, "\"ok\":false"));
+        assert(has(result, "streaming_failed"));
+        assert(!has(result, "\"delivery\":\"typed\""));
+        assert(has(result, "\"pending_recording\":true"));
+        assert(typed_text.empty() && !streaming);
+        expectOk(f.call("discard_recording"));
+        fail_typing = fail_stream_decode = false;
+        expectOk(f.call("start_recording"));
+        waitForAudio(f);
+        expectOk(f.call("stop_recording"));
+        assert(typed_text == "hello world.");
+    }
+}
+
+void test_status_and_capture_stop_do_not_wait_for_decoder() {
+    Fixture f(true);
+    expectOk(f.load());
+    block_stream_decode = true;
+    expectOk(f.call("start_recording"));
+    {
+        std::unique_lock<std::mutex> lock(engine_mutex);
+        assert(engine_changed.wait_for(lock, 3s, [] { return stream_entered; }));
+    }
+    auto status = std::async(std::launch::async, [&] { return f.call("status"); });
+    assert(status.wait_for(300ms) == std::future_status::ready);
+    expectOk(status.get());
+    auto stop = std::async(std::launch::async, [&] { return f.call("stop_recording"); });
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!has(f.call("status"), "\"backend_running\":false")) {
+        assert(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(10ms);
+    }
+    assert(stop.wait_for(10ms) != std::future_status::ready);
+    assert(has(f.call("unload_model"), "model_busy"));
+    assert(has(f.call("transcribe_recording"), "model_busy"));
+    {
+        std::lock_guard<std::mutex> lock(engine_mutex);
+        block_stream_decode = false;
+    }
+    engine_changed.notify_all();
+    expectOk(stop.get());
+    assert(typed_text == "hello world.");
+}
+
+void test_shutdown_joins_stream_before_unloading() {
+    Fixture f(true);
+    expectOk(f.load());
+    block_stream_decode = true;
+    expectOk(f.call("start_recording"));
+    {
+        std::unique_lock<std::mutex> lock(engine_mutex);
+        assert(engine_changed.wait_for(lock, 3s, [] { return stream_entered; }));
+    }
+    auto shutdown = std::async(std::launch::async, [&] { f.daemon.stop(); });
+    assert(shutdown.wait_for(100ms) != std::future_status::ready);
+    {
+        std::lock_guard<std::mutex> lock(engine_mutex);
+        block_stream_decode = false;
+    }
+    engine_changed.notify_all();
+    shutdown.get(); // Fake unload asserts that the streaming decoder is gone.
+    assert(!streaming);
+}
+
+void test_slow_decoder_drains_backlog_with_overlap() {
+    allow_streaming = true;
+    fail_typing = fail_stream_decode = block_stream_decode = false;
+    stream_sample_counts.clear();
+    typed_text.clear();
+    final_passes = 0;
+    saxon::WhisperEngine engine;
+    assert(engine.loadModel("test"));
+    saxon::AudioCapture capture(saxon::AudioCaptureConfig{});
+    saxon::StreamTranscriber driver(engine, capture);
+    saxon::WhisperConfig whisper;
+    saxon::OutputModeConfig output;
+    output.output_mode = "stream";
+    std::string error;
+    assert(driver.start(whisper, output, 16000, &error));
+    driver.stopPumping();
+    // Release after a decoder stall: all 23 seconds must be visited with at
+    // least five seconds of overlap, not just the most recent ten seconds.
+    const auto result = driver.pump(std::vector<int16_t>(23 * 16000, 100), true);
+    assert(result.error.empty() && typed_text == "hello world.");
+    assert(stream_sample_counts == std::vector<size_t>({5 * 16000, 10 * 16000,
+        15 * 16000, 20 * 16000, 23 * 16000}));
+    assert(final_passes == 1);
+    driver.stop();
+}
+
 int main(int argc, char* argv[]) {
     if (argc > 1) {
         // Fake FFmpeg: stream known PCM until AudioCapture terminates/reaps us.
+        if (std::string(argv[0]).find("delayed-pcm") != std::string::npos)
+            usleep(500000); // Several worker polls before the first PCM arrives.
         const int16_t samples[160] = {100, -100};
         while (write(STDOUT_FILENO, samples, sizeof samples) == sizeof samples) usleep(10000);
         return 0;
     }
     executable = std::filesystem::canonical(argv[0]).string();
+    test_stream_types_live_and_flushes_on_f5_release();
+    test_short_f5_press_decodes_before_teardown();
+    test_stream_failure_preserves_audio_and_reports_error();
+    test_status_and_capture_stop_do_not_wait_for_decoder();
+    test_shutdown_joins_stream_before_unloading();
+    test_slow_decoder_drains_backlog_with_overlap();
     test_capture_without_model_and_retry();
     test_capture_diagnostics_survive_stop_and_discard();
     test_capture_logs_only_transitions();

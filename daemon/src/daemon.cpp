@@ -368,6 +368,7 @@ void Daemon::stop() {
         state_.audio_capture->stopCapture();
         logCaptureDiagnostics();
     }
+    if (state_.stream) state_.stream->stop();
     if (state_.engine) {
         state_.engine->unloadModel();
     }
@@ -459,7 +460,7 @@ std::string Daemon::listModelsResponse() const {
 }
 
 std::string Daemon::activeEngine() const {
-    if (state_.cloud->isConfigured()) return "cloud";
+    if (!isStreamingOutput() && state_.cloud->isConfigured()) return "cloud";
     // Streaming still runs a local model; it is the delivery that differs.
     if (engineIsVoz()) return "voz";
     if (isStreamingOutput()) return "stream";
@@ -586,11 +587,6 @@ std::string Daemon::finishStreamingResponse() {
         "\",\"text\":\"" + jsonEscape(text) +
         "\",\"duration_ms\":" + std::to_string(duration_ms) +
         ",\"delivery\":\"typed\"";
-    if (!injection_error.empty()) {
-        // The text was produced but may not have reached the application, which
-        // the user needs to know before going looking for it in the document.
-        response += ",\"injection_error\":\"" + jsonEscape(injection_error) + "\"";
-    }
     response += ",\"recording\":false,\"pending_recording\":false,\"recorded_samples\":0";
     return okResponse(response);
 }
@@ -598,6 +594,10 @@ std::string Daemon::finishStreamingResponse() {
 std::string Daemon::transcribeRecording() {
     auto recording = state_.recording_session->status();
     if (recording.recording) return errorResponse("recording_in_progress", "Stop microphone capture before transcribing");
+    // Capture may already be closed while the streaming worker/final pass still
+    // owns the decoder. A second client must not start one-shot inference then.
+    if (state_.stream->isStreaming())
+        return errorResponse("model_busy", "Streaming is still finishing this recording");
     if (!recording.pending) return errorResponse("no_pending_recording", "No recording is waiting for transcription");
 
     std::unique_lock<std::mutex> operation(model_operation_mutex_, std::try_to_lock);
@@ -849,7 +849,7 @@ std::string Daemon::outputModeResponseLocked() const {
     result += "\"streaming\":" + std::string(
         state_.stream->isStreaming() || state_.voz->isStreaming() ? "true" : "false") + ",";
     result += "\"stream_chunk_ms\":" + std::to_string(transcription.stream_chunk_ms) + ",";
-    result += "\"stream_commit_ms\":" + std::to_string(transcription.stream_commit_ms);
+    result += "\"stream_commit_ms\":0"; // Legacy field: eager output has no commit delay.
     result += "},";
     result += "\"injection\":" + injectionResponseLocked();
     return result;
@@ -1088,7 +1088,8 @@ std::string Daemon::handleCommand(const std::string& request_json) {
         }
         result += ",\"streaming\":" + std::string(
             state_.stream->isStreaming() || state_.voz->isStreaming() ? "true" : "false");
-        result += ",\"stream_error\":\"" + jsonEscape(state_.stream->lastError()) + "\"";
+        result += ",\"stream_error\":\"" + jsonEscape(engineIsVoz()
+            ? state_.voz->lastError() : state_.stream->lastError()) + "\"";
         result += ",\"stream_passes\":" + std::to_string(state_.stream->passes());
         result += ",\"injection_available\":" + std::string(
             TextInjector::isAvailable(nullptr) ? "true" : "false");
@@ -1098,6 +1099,9 @@ std::string Daemon::handleCommand(const std::string& request_json) {
 
     if (command == "start_recording") {
         std::lock_guard<std::mutex> recording_lock(recording_operation_mutex_);
+        std::unique_lock<std::mutex> model_lock(model_operation_mutex_, std::defer_lock);
+        if (isStreamingOutput() && !model_lock.try_lock())
+            return errorResponse("model_busy", "A model operation or transcription is in progress");
         // Stream mode has to refuse before the microphone opens. A recording that
         // cannot be delivered anywhere is worse than one that never started.
         if (isStreamingOutput()) {
@@ -1136,21 +1140,18 @@ std::string Daemon::handleCommand(const std::string& request_json) {
                 started = state_.voz->startStreaming(
                     state_.config->audio.sample_rate, &error);
             } else {
+                state_.model_manager->onInferenceStart();
                 started = state_.stream->start(state_.config->whisper,
                     state_.config->transcription,
                     state_.config->audio.sample_rate, &error);
             }
             if (!started) {
+                if (!engineIsVoz()) state_.model_manager->onInferenceEnd();
                 // Leaving a recording running that can never be delivered would
                 // leave the user talking into a void, so it is undone.
                 state_.recording_session->stop();
                 state_.recording_session->discard();
                 return errorResponse("input_injection_unavailable", error);
-            }
-            if (!engineIsVoz()) {
-                // The model is in use for as long as the stream is, so the manager
-                // reports it as busy and model changes are refused until it ends.
-                state_.model_manager->onInferenceStart();
             }
         }
         return recordingResponse();
@@ -1264,6 +1265,7 @@ std::string Daemon::handleCommand(const std::string& request_json) {
     }
 
     if (command == "select_model") {
+        if (state_.stream->isStreaming()) return errorResponse("model_busy", kStreamingInProgress);
         if (!hasJsonKey(request_json, "name")) {
             return errorResponse("invalid_params", "name required");
         }

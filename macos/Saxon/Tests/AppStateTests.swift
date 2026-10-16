@@ -1,17 +1,19 @@
 import Foundation
+import Combine
 
 // Replace UI-only effects so these checks never prompt for permission, show
 // windows, change the menu bar, or type into the user's active application.
 @MainActor final class CursorOverlayManager {
     static let shared = CursorOverlayManager()
     private(set) var isEnabled = true
+    private(set) var mode = "none"
     func setEnabled(_ enabled: Bool) { isEnabled = enabled }
     func startMonitoring() {}
     nonisolated func stopMonitoring() {}
     func refreshAccessibility() {}
-    func hideOverlay() {}
-    func showRecordingOverlay() {}
-    func showTranscribingOverlay() {}
+    func hideOverlay() { mode = "none" }
+    func showRecordingOverlay() { mode = "recording" }
+    func showTranscribingOverlay() { mode = "transcribing" }
 }
 @MainActor final class AnimatedMenuBarIcon {
     enum Mode { case idle, recording, transcribing }
@@ -92,6 +94,24 @@ import Foundation
         precondition(state.availableModels.count == 1)
         precondition(state.modelInventoryError == nil)
 
+        _ = try await client.send(IPCRequest(command: "test_good_status"))
+        _ = await state.refreshStatus()
+        var changes = 0
+        let subscription = state.objectWillChange.sink { changes += 1 }
+        for _ in 0..<5 { _ = await state.refreshStatus() }
+        precondition(changes == 0, "Idle polling must not redraw an unchanged UI")
+        subscription.cancel()
+
+        _ = try await client.send(IPCRequest(command: "test_recording"))
+        _ = await state.refreshStatus()
+        precondition(CursorOverlayManager.shared.mode == "recording")
+        _ = try await client.send(IPCRequest(command: "test_stream_error"))
+        _ = await state.refreshStatus()
+        precondition(state.operationError == "Typing permission was revoked")
+        _ = try await client.send(IPCRequest(command: "test_ready"))
+        _ = await state.refreshStatus()
+        precondition(CursorOverlayManager.shared.mode == "none" && state.operationError == nil)
+
         // Show an inventory failure, retain the last good list, and recover.
         _ = try await client.send(IPCRequest(command: "test_bad_models"))
         await state.loadModels()
@@ -108,6 +128,7 @@ import Foundation
         precondition(state.canTranscribe)
         await state.transcribeRecording()
         precondition(copied == ["The complete Voz transcript."])
+        precondition(state.operationError == nil)
         precondition(!state.hasPendingRecording)
 
         // Streamed text must not overwrite the clipboard as well.

@@ -657,7 +657,7 @@ Read where finished text goes, and whether the daemon is allowed to type it.
 ```json
 {"ok": true,
  "output_mode": {"mode": "clipboard", "streaming": false,
-                 "stream_chunk_ms": 1000, "stream_commit_ms": 800},
+                 "stream_chunk_ms": 1000, "stream_commit_ms": 0},
  "injection": {"available": false, "reason": "..."}}
 ```
 
@@ -665,6 +665,29 @@ Read where finished text goes, and whether the daemon is allowed to type it.
 actually running, so a client can tell "set to stream" from "streaming right now".
 `injection` reports Accessibility access for streaming text or automatic paste;
 `reason` is present only when `available` is false.
+
+Whisper typing decodes overlapping ten-second audio windows, normally after each
+second of new audio. The first returned hypothesis is delivered immediately;
+`stream_commit_ms` is a legacy field and now reports zero. Revisions are aligned
+against the preceding hypothesis so only new text is appended. Already typed
+words are not rewritten, so eager output may retain provisional recognition errors.
+
+Whisper and Voz send recognized text through a separate typing queue. It posts
+one composed character at a time, normally 25 ms apart, with 35 ms after spaces,
+45 ms after commas/colons/semicolons and 70 ms after sentence punctuation/newlines.
+Recognition continues while letters are delivered. F5 release stops capture
+immediately, then drains the final text at the same pace before reporting
+`delivery: "typed"`. Shutdown cancels pending letters. Copy/paste delivery is
+unchanged.
+
+The F5 shortcut uses `start_recording` on press and `stop_recording` on release.
+Release closes capture, joins the streaming worker, decodes the remaining audio,
+and only then frees the decoder. Successful stop replies have `delivery: "typed"`;
+clients must not paste them again. A decode or injection failure returns
+`ok: false`, `error: "streaming_failed"`, `delivery: "partial"`, and preserves the
+recording for recovery. Status exposes `stream_error` and `stream_passes` without
+including transcript text. Streaming always uses the selected local engine,
+even when a cloud provider is configured.
 
 ### set_output_mode
 

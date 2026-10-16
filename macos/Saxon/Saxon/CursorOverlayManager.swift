@@ -89,6 +89,7 @@ final class CursorOverlayManager: ObservableObject {
 
     func hideOverlay() {
         // A mode can be active while its target position is unavailable.
+        guard overlayMode != .none || isOverlayVisible || pointerTimer != nil else { return }
         overlayMode = .none
         isOverlayVisible = false
         sessionAnchor = nil
@@ -110,9 +111,10 @@ final class CursorOverlayManager: ObservableObject {
         guard pointerTimer == nil else { return }
         // Sampling the pointer works across apps, menus, drags, and displays
         // without listening to keystrokes or relying on a prior click.
-        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refreshOverlayPosition() }
         }
+        timer.tolerance = 0.005
         pointerTimer = timer
         RunLoop.main.add(timer, forMode: .common)
     }
@@ -124,7 +126,8 @@ final class CursorOverlayManager: ObservableObject {
             let screen = NSScreen.screens.first { NSMouseInRect(point, $0.frame, false) }
                 ?? NSScreen.main ?? NSScreen.screens.first
             if let frame = screen?.frame {
-                overlayWindow.setFrameOrigin(Self.pointerPosition(at: point, in: frame))
+                let origin = Self.pointerPosition(at: point, in: frame)
+                if overlayWindow.frame.origin != origin { overlayWindow.setFrameOrigin(origin) }
                 if !isOverlayVisible {
                     isOverlayVisible = true
                     overlayWindow.orderFrontRegardless()

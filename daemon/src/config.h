@@ -111,10 +111,9 @@ struct DaemonConfig {
         // streaming. Smaller feels more immediate and costs more CPU per second
         // of speech; larger is cheaper but lags further behind the speaker.
         int stream_chunk_ms = 1000;
-        // How far behind the newest audio a segment has to fall before its text
-        // counts as settled and is typed. This is what stops a word that whisper
-        // is still revising from being typed and then contradicted.
-        int stream_commit_ms = 800;
+        // Legacy setting, accepted for config compatibility. Typing now emits
+        // the first hypothesis immediately, without a confirmation delay.
+        int stream_commit_ms = 0;
         // Which local engine transcribes: "whisper" (the default)
         // or "voz", which runs in the vozd helper on the Neural
         // Engine. A configured cloud provider still takes

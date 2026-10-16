@@ -11,6 +11,8 @@ granted = False
 mode = "clipboard"
 bad_status = False
 bad_models = False
+activity = "ready"
+stream_error = ""
 
 with socket.socket(socket.AF_UNIX) as server:
     server.bind(sys.argv[1])
@@ -26,8 +28,14 @@ with socket.socket(socket.AF_UNIX) as server:
             elif command == "test_bad_status": bad_status = True
             elif command == "test_bad_models": bad_models = True
             elif command == "test_good_models": bad_models = False
+            elif command == "test_good_status": bad_status = False
+            elif command == "test_recording": activity = "recording"
+            elif command == "test_ready": activity = "ready"; stream_error = ""
+            elif command == "test_stream_error": stream_error = "Typing permission was revoked"
             elif command == "status":
-                response = {"ok": True, "state": "ready", "output_mode": mode,
+                response = {"ok": True, "state": activity, "recording": activity == "recording",
+                            "model_state": "inference" if activity == "recording" else "idle",
+                            "stream_error": stream_error, "output_mode": mode,
                             "injection_available": granted}
                 if bad_status: response["output_mode"] = 42
             elif command == "list_models":
@@ -35,6 +43,7 @@ with socket.socket(socket.AF_UNIX) as server:
             elif command == "list_history": response["entries"] = []
             elif command == "transcribe_recording":
                 response.update(transcription="The complete Voz transcript.", pending_recording=False)
+            elif command == "paste_clipboard": pass
             elif command in ("set_output_mode", "get_output_mode", "request_input_injection"):
                 if command == "request_input_injection":
                     raise AssertionError("The app requested permission even though it was granted")

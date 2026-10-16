@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <numeric>
 #include <stdexcept>
 
 namespace saxon {
@@ -98,7 +97,7 @@ bool StreamTranscriber::start(const WhisperConfig& whisper, const OutputModeConf
     }
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        typed_.clear();
+        std::lock_guard<std::mutex> status_lock(status_mutex_);
         hypothesis_.clear();
         window_start_ms_ = 0;
         last_error_.clear();
@@ -107,6 +106,10 @@ bool StreamTranscriber::start(const WhisperConfig& whisper, const OutputModeConf
         chunk_samples_ = rate * std::clamp(output.stream_chunk_ms, 200, 5000) / 1000;
     }
     passes_.store(0);
+    if (!typing_.start(error)) {
+        engine_.stopStreaming();
+        return false;
+    }
     stopping_.store(false);
     streaming_.store(true);
     try { thread_ = std::thread(&StreamTranscriber::run, this); }
@@ -120,6 +123,8 @@ void StreamTranscriber::stopPumping() {
     if (thread_.joinable()) thread_.join();
 }
 void StreamTranscriber::stop() {
+    requestStop();
+    typing_.cancel();
     stopPumping();
     engine_.stopStreaming();
     streaming_.store(false);
@@ -132,9 +137,14 @@ StreamPass StreamTranscriber::pump(bool final_pass) {
 StreamPass StreamTranscriber::pump(const std::vector<int16_t>& samples, bool final_pass) {
     std::lock_guard<std::mutex> lock(mutex_);
     StreamPass result;
-    result.total = typed_;
-    if (!last_error_.empty()) { result.error = last_error_; return result; }
-    if (!engine_.isStreaming() || samples.empty()) return result;
+    result.total = typedText();
+    result.error = lastError();
+    if (!result.error.empty() || !engine_.isStreaming() || samples.empty()) {
+        if (final_pass) typing_.finish();
+        result.total = typedText();
+        result.error = lastError();
+        return result;
+    }
     try {
         // Drain backlog in overlapping windows too, so a slow decoder or F5
         // release cannot silently skip audio older than the latest window.
@@ -162,22 +172,29 @@ StreamPass StreamTranscriber::pump(const std::vector<int16_t>& samples, bool fin
                 const auto delta = newlyCommittedText(hypothesis_, hypothesis, window_start > window_start_ms_);
                 if (!delta.empty()) {
                     std::string error;
-                    if (!TextInjector::typeText(delta, &error))
+                    if (!typing_.enqueue(delta, &error))
                         throw std::runtime_error(error.empty() ? "The typing shortcut could not be sent" : error);
-                    typed_ += delta;
                     result.delta += delta;
-                    result.injected = true;
+                    result.queued = true;
                     hypothesis_ = hypothesis;
                     window_start_ms_ = window_start;
                 }
             }
         } while (consumed < samples.size());
     } catch (const std::exception& error) {
-        last_error_ = error.what();
-        result.error = last_error_;
+        result.error = error.what();
+        {
+            std::lock_guard<std::mutex> status_lock(status_mutex_);
+            last_error_ = result.error;
+        }
         requestStop();
     }
-    result.total = typed_;
+    // F5 release drains the final letters before reporting delivery/history as
+    // complete. The microphone and decoder worker have already stopped.
+    if (final_pass) typing_.finish();
+    result.total = typedText();
+    result.error = lastError();
+    if (!result.error.empty()) requestStop();
     return result;
 }
 
@@ -190,6 +207,7 @@ void StreamTranscriber::run() {
         }
         capture_.waitForSampleCount(target, std::chrono::milliseconds(100));
         if (stopping_.load()) break;
+        if (!typing_.lastError().empty()) { requestStop(); break; }
         const size_t available = capture_.capturedSampleCount();
         if (available < target && capture_.isCapturing()) continue;
         if (!available) break;
@@ -199,11 +217,10 @@ void StreamTranscriber::run() {
 }
 
 std::string StreamTranscriber::typedText() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return typed_;
+    return typing_.typedText();
 }
 std::string StreamTranscriber::lastError() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return last_error_;
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    return last_error_.empty() ? typing_.lastError() : last_error_;
 }
 }

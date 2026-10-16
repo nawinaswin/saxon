@@ -38,7 +38,7 @@ enum DaemonState: String, Codable {
     }
 }
 
-struct DaemonModelInfo: Codable, Identifiable {
+struct DaemonModelInfo: Codable, Identifiable, Equatable {
     let name: String
     let path: String
     let description: String
@@ -93,7 +93,7 @@ enum ModelState: String, Codable {
     var isResident: Bool { self != .unloaded && self != .loading && self != .unloading }
 }
 
-struct TranscriptionEntry: Codable, Identifiable {
+struct TranscriptionEntry: Codable, Identifiable, Equatable {
     let id: Int64
     let timestamp: String
     let durationMs: Int64
@@ -396,7 +396,7 @@ struct OutputModeSettings: Codable, Equatable {
             self.mode = mode
             streaming = false
             streamChunkMs = 1000
-            streamCommitMs = 800
+            streamCommitMs = 0
             injection = nil
             return
         }
@@ -404,7 +404,7 @@ struct OutputModeSettings: Codable, Equatable {
         mode = try container.decodeIfPresent(String.self, forKey: .mode) ?? OutputMode.clipboard.rawValue
         streaming = try container.decodeIfPresent(Bool.self, forKey: .streaming) ?? false
         streamChunkMs = try container.decodeIfPresent(Int.self, forKey: .streamChunkMs) ?? 1000
-        streamCommitMs = try container.decodeIfPresent(Int.self, forKey: .streamCommitMs) ?? 800
+        streamCommitMs = try container.decodeIfPresent(Int.self, forKey: .streamCommitMs) ?? 0
         injection = try container.decodeIfPresent(InjectionStatus.self, forKey: .injection)
     }
 
@@ -492,6 +492,7 @@ struct IPCResponse: Codable {
     // Compatibility with the scalar fields in older status replies.
     let injection_available: Bool?
     let streaming: Bool?
+    let stream_error: String?
     let `data`: [String: AnyCodable]?
 }
 
