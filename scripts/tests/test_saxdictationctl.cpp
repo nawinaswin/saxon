@@ -99,6 +99,13 @@ int main() {
         check(command({"history", "00012"}).request == R"({"command":"list_history","params":{"limit":12}})", "history number normalization");
         check(command({"warm", "on"}).request == R"({"command":"set_warm_mode","params":{"enabled":true}})", "warm on");
         check(command({"warm", "off"}).request == R"({"command":"set_warm_mode","params":{"enabled":false}})", "warm off");
+        check(command({"memory-management", "on"}).request == R"({"command":"set_automatic_memory_management","params":{"enabled":true}})", "memory management on");
+        check(command({"memory-management", "off"}).request == R"({"command":"set_automatic_memory_management","params":{"enabled":false}})", "memory management off");
+        rejects([&] { command({"memory-management"}); }, "missing memory management value accepted");
+        rejects([&] { command({"memory-management", "maybe"}); }, "invalid memory management value accepted");
+        check(command({"eject-model"}).request == R"({"command":"eject_model"})", "eject model");
+        check(command({"inactivity-timeout", "600"}).request == R"({"command":"set_inactivity_timeout","params":{"seconds":600}})", "idle timeout");
+        rejects([&] { command({"inactivity-timeout", "0"}); }, "zero idle timeout accepted");
         check(command({"load-model", "Whisper Medium"}).request == R"({"command":"load_model","params":{"name":"Whisper Medium"}})", "model name");
         check(command({"select-model", "tiny"}).request == R"({"command":"select_model","params":{"name":"tiny"}})", "model selection");
         check(command({"select-model", "none"}).request == R"({"command":"select_model","params":{"name":""}})", "cleared model selection");

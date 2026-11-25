@@ -1,8 +1,9 @@
+#include "session/dictation_session.h"
 // No microphone or system keystrokes: capture delivery in memory, but optionally
 // use a real Whisper model and PCM speech fixture through the production driver.
-#include "stream_transcriber.h"
-#include "config.h"
-#include "text_injector.h"
+#include "backends/whisper/whisper_backend.h"
+#include "config/config.h"
+#include "output/text_injector.h"
 #include <cassert>
 #include <chrono>
 #include <filesystem>
@@ -114,12 +115,11 @@ void testRealSpeech(const char* model, const char* path) {
     assert(engine.loadModel(model));
     assert(!engine.startStreaming(48000));
     saxon::AudioCapture capture(saxon::AudioCaptureConfig{});
-    saxon::StreamTranscriber stream(engine, capture);
-    saxon::WhisperConfig config;
-    saxon::OutputModeConfig output;
-    output.output_mode = "stream";
+    saxon::WhisperBackend stream(engine, capture);
+    saxon::DictationSession session(capture);
+    saxon::TranscriptionOptions options;
     std::string error;
-    assert(stream.start(config, output, 16000, &error));
+    assert(session.startStreaming(stream, options, &error));
     stream.stopPumping(); // Manual clock, decoder must remain alive until final.
     assert(engine.isStreaming());
     size_t first = 0;
@@ -133,17 +133,19 @@ void testRealSpeech(const char* model, const char* path) {
     assert(first > 0 && first <= 3 * 16000); // Single-segment live output, before release.
     auto result = stream.pump(audio, true);
     assert(result.error.empty() && !result.total.empty());
-    assert(result.total == delivered);
     assert(stream.pump(audio, true).delta.empty()); // Finalization must not duplicate.
+    session.finishStreaming(audio);
+    assert(session.lastError().empty());
+    assert(result.total == delivered && session.typedText() == delivered);
     std::cout << "final_delta=[" << result.delta << "]\nDELIVERED: " << delivered << std::endl;
     std::cout << "First output at " << first / 16 << " ms of audio; test elapsed "
               << std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() << " s\n";
-    stream.stop();
+    session.cancelStreaming();
     assert(!engine.isStreaming());
-    assert(stream.start(config, output, 16000, &error));
+    assert(session.startStreaming(stream, options, &error));
     stream.stopPumping();
-    assert(stream.typedText().empty());
-    stream.stop();
+    assert(session.typedText().empty());
+    session.cancelStreaming();
 }
 
 int main(int argc, char* argv[]) {

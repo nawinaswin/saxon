@@ -1,4 +1,4 @@
-#include "transcription_store.h"
+#include "storage/transcription_store.h"
 #include <cassert>
 #include <cstdio>
 #include <iostream>

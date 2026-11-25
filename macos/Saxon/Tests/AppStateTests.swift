@@ -32,6 +32,7 @@ import Combine
         precondition(responses.count == 10 && responses.allSatisfy(\.ok))
         precondition(responses[0].output_mode?.mode == "clipboard")
         precondition(responses[0].injection != nil)
+        precondition(responses[0].automatic_memory_management == true)
         precondition(responses[1].models?.count == 4)
         precondition(responses[1].storage?.models_installed == 1)
         precondition(responses[4].engine == "whisper")
@@ -65,6 +66,34 @@ import Combine
         precondition(state.daemonState == .ready && state.connectionError == nil)
         precondition(state.availableModels.count == 1 && state.modelStorage != nil)
         precondition(state.injectionStatus?.available == false)
+
+        // Both UI surfaces read one daemon-backed setting. Failed loads must
+        // leave the switch off; eject updates policy and load state together.
+        _ = try await client.send(IPCRequest(command: "test_fail_warm"))
+        await state.setWarmMode(true)
+        precondition(!state.warmMode && state.operationError == "Could not load the model")
+        _ = try await client.send(IPCRequest(command: "test_allow_warm"))
+        await state.setWarmMode(true)
+        precondition(state.warmMode && state.localModelLoaded && !state.isChangingWarmMode)
+        await state.setInactivityTimeout(600)
+        precondition(state.inactivityTimeout == 600)
+        await state.ejectModel()
+        precondition(!state.warmMode && !state.localModelLoaded)
+        await state.setWarmMode(true)
+        await state.setWarmMode(false)
+        precondition(!state.warmMode && state.localModelLoaded)
+        precondition(DaemonCommand.setWarmMode(enabled: true).timeout >= 120)
+
+        precondition(state.automaticMemoryManagement)
+        await state.setAutomaticMemoryManagement(false)
+        precondition(!state.automaticMemoryManagement && !state.isSavingAutomaticMemoryManagement)
+        precondition(state.localModelLoaded && !state.warmMode)
+        _ = try await client.send(IPCRequest(command: "test_fail_memory_management"))
+        await state.setAutomaticMemoryManagement(true)
+        precondition(!state.automaticMemoryManagement && state.operationError == "Could not save memory management")
+        _ = try await client.send(IPCRequest(command: "test_allow_memory_management"))
+        await state.setAutomaticMemoryManagement(true)
+        precondition(state.automaticMemoryManagement && state.operationError == nil)
 
         // Grant access outside the app, then choose Type while its cached
         // permission is still false. The fresh daemon check must win.
@@ -124,6 +153,9 @@ import Combine
         state.selectedModel = ""
         state.transcriptionEngine = "voz"
         state.vozStatus = try JSONDecoder().decode(VozStatus.self, from: Data(#"{"available":true,"downloaded":true}"#.utf8))
+        precondition(!state.localModelLoaded && state.statusLabel == "Model Not Loaded")
+        state.vozStatus = try JSONDecoder().decode(VozStatus.self, from: Data(#"{"available":true,"downloaded":true,"loaded":true}"#.utf8))
+        precondition(state.localModelLoaded && state.statusLabel == "Ready")
         state.hasPendingRecording = true
         precondition(state.canTranscribe)
         await state.transcribeRecording()

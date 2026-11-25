@@ -63,6 +63,8 @@ class Layout:
                     SAXON_VOZ_CACHE_ROOT=str(self.data / "models/voz"))
         if self.project_local:
             env["SAXON_PREFERENCES_FILE"] = str(self.data / "preferences.plist")
+            env["SAXON_LAUNCH_AGENT_PLIST"] = str(self.plist)
+            env["SAXON_KARABINER_CLI"] = str(self.cli)
             env["TMPDIR"] = str(self.cache) + "/"
         return env
 

@@ -12,7 +12,8 @@
     "ffmpeg_path": "ffmpeg",
     "input_device": null,
     "backend": "coreaudio",
-    "rate_guard": false
+    "rate_guard": false,
+    "keep_mic_warm": false
   },
   "whisper": {
     "model_dir": "~/Library/Application Support/Saxon/models",
@@ -44,6 +45,7 @@
     }
   ],
   "model_management": {
+    "automatic_memory_management": true,
     "warm_mode": false,
     "inactivity_timeout_seconds": 300,
     "auto_reload": true,

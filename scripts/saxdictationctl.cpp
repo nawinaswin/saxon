@@ -1,7 +1,7 @@
 // saxdictationctl — C++17 client for saxdictationd's JSON Lines socket protocol.
 // Build: c++ -std=c++17 -O2 -o saxdictationctl scripts/saxdictationctl.cpp
 
-#include "../daemon/src/json_response.h"
+#include "../daemon/src/ipc/json_response.h"
 
 #include <cerrno>
 #include <charconv>
@@ -182,6 +182,7 @@ Command make_command(int argc, char* argv[]) {
     else if (action == "status" || action == "shutdown") command = action;
     else if (action == "permissions") command = "get_input_injection";
     else if (action == "unload-model") command = "unload_model";
+    else if (action == "eject-model") command = "eject_model";
     else if (action == "list-models") command = "list_models";
     else if (action == "load-model" || action == "delete-model" || action == "search-history") {
         if (argc != 3 || !*argv[2]) throw std::runtime_error(action + " requires one nonempty argument");
@@ -194,6 +195,16 @@ Command make_command(int argc, char* argv[]) {
         if (argc != 3) throw std::runtime_error("select-model requires a model name or 'none'");
         command = "select_model";
         params = "{\"name\":" + json_string(std::string(argv[2]) == "none" ? "" : argv[2]) + "}";
+        expected_argc = 3;
+    } else if (action == "inactivity-timeout") {
+        if (argc != 3) throw std::runtime_error("inactivity-timeout requires seconds between 60 and 3600");
+        int seconds = 0;
+        const auto arg = std::string(argv[2]);
+        const auto parsed = std::from_chars(arg.data(), arg.data() + arg.size(), seconds);
+        if (parsed.ec != std::errc() || parsed.ptr != arg.data() + arg.size() || seconds < 60 || seconds > 3600)
+            throw std::runtime_error("inactivity-timeout requires seconds between 60 and 3600");
+        command = "set_inactivity_timeout";
+        params = "{\"seconds\":" + std::to_string(seconds) + "}";
         expected_argc = 3;
     } else if (action == "max-models") {
         if (argc != 3) throw std::runtime_error("max-models requires a whole number between 1 and 16");
@@ -260,11 +271,11 @@ Command make_command(int argc, char* argv[]) {
         command = "get_recording";
         params = "{\"id\":" + std::to_string(id) + "}";
         expected_argc = 3;
-    } else if (action == "warm") {
+    } else if (action == "warm" || action == "memory-management") {
         if (argc != 3 || (std::string(argv[2]) != "on" && std::string(argv[2]) != "off")) {
-            throw std::runtime_error("warm requires on or off");
+            throw std::runtime_error(action + " requires on or off");
         }
-        command = "set_warm_mode";
+        command = action == "warm" ? "set_warm_mode" : "set_automatic_memory_management";
         params = std::string("{\"enabled\":") + (std::string(argv[2]) == "on" ? "true}" : "false}");
         expected_argc = 3;
     } else if (action == "engine") {
@@ -389,7 +400,7 @@ void usage(const char* executable, std::ostream& out) {
         << "  stop-capture                 Stop microphone; keep audio for later\n"
         << "  transcribe-recording         Transcribe saved audio with the loaded model\n"
         << "  discard-recording            Discard saved audio\n"
-        << "  status\n  load-model <name>\n  unload-model\n  warm <on|off>\n"
+        << "  status\n  load-model <name>\n  unload-model\n  eject-model\n  warm <on|off>\n  memory-management <on|off>\n  inactivity-timeout <seconds>\n"
         << "  permissions                  Read typing access without prompting\n"
         << "  list-models\n  max-models <1-16>\n  delete-model <name>\n"
         << "  select-model <name|none>\n"

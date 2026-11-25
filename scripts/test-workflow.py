@@ -246,6 +246,7 @@ def main():
         else:
             if not args.gui:
                 run([sys.executable, REPO / "scripts/tests/test_lifecycle.py"])
+                run([sys.executable, REPO / "scripts/tests/test_setup.py"])
                 results["development_exit_handling"] = "passed"
                 run(["ctest", "--test-dir", layout.build / "daemon", "--output-on-failure", "--no-tests=error", "--timeout", "30"])
                 results["cpp"] = "passed"

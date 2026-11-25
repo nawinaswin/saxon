@@ -31,8 +31,10 @@ run: all
 	@python3 scripts/lifecycle.py run --profile "$(PROFILE)"
 debug: all
 	@python3 scripts/lifecycle.py debug --profile "$(PROFILE)" --component "$(or $(COMPONENT),app)"
-install reinstall:
-	@echo "Installation is paused. Use make all and make run from this project."
-	@exit 1
+install:
+	@if [ "$(PROFILE)" != "release" ]; then echo "Use make run for development. Install the user app with make PROFILE=release install."; exit 1; fi
+	@$(MAKE) all PROFILE=release
+	@python3 scripts/lifecycle.py install --profile release
+reinstall: install
 uninstall purge clean reset-dev reset-permissions diagnose:
-	@python3 scripts/lifecycle.py $@ --profile "$(PROFILE)"
+	@python3 scripts/lifecycle.py $@ --profile "$(PROFILE)" $(ARGS)

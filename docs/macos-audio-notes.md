@@ -40,7 +40,7 @@ It is not a resampling artifact: the shortfall is identical with no `-ar` at all
 and `-thread_queue_size` / `-fflags nobuffer` do not change it.
 
 **This is why capture no longer uses FFmpeg.** The daemon now drives the Core Audio
-device IOProc directly (`daemon/src/coreaudio_capture.cpp`), which delivers 99.9-101.2%
+device IOProc directly (`daemon/src/audio/coreaudio_capture.cpp`), which delivers 99.9-101.2%
 of wall clock with an exact frame count per callback. FFmpeg remains available as
 `audio.backend: "ffmpeg"` for fallback use.
 

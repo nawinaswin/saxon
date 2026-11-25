@@ -22,7 +22,7 @@ application rebuild was performed during the investigation.
 - The current `InjectionStatus.permissionApplicationURL` implementation resolves
   that path to the nearest enclosing engine `.app`. The daemon's error string
   still says “Show Daemon” and “exact executable”; that guidance is inconsistent
-  with the app's “Show Engine” button and bundle-based packaging.
+  with the app's “Show Saxon Engine in Finder” action and bundle-based packaging.
 - The actual Device Control and Data Access pane exposed both Add and Remove.
   Remove was disabled with no app selected, and enabled when an app row became
   selected. Its minus icon is at the bottom left, immediately beside plus.
@@ -109,13 +109,14 @@ through a permission grant during this investigation. Apple's
 [keyboard shortcut reference](https://support.apple.com/en-au/102650) documents
 Command-Shift-G for Go to Folder.
 
-If Show Engine reveals a bare executable, compare Permission Details with the
+If Show Saxon Engine in Finder reveals a bare executable, compare the daemon's
+reported path with the
 path above: the source currently resolves bundled executable paths to the
 owning app, but falls back to the executable for a legacy unbundled daemon.
-The executable path displayed in Permission Details is also intentionally more
-specific than the item Show Engine should reveal.
+The executable path is intentionally more specific than the item Finder should
+reveal.
 
-Restart the engine after changing permission and use Check Again. Neither a
+Return to Saxon after changing permission to refresh its status. Neither a
 checked old row nor LaunchServices registration proves that the current process
 is authorized. Attribution to a main app versus its helper also depends on the
 launch arrangement; embedding a binary alone does not establish that the outer

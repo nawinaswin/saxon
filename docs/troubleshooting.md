@@ -146,27 +146,27 @@ the interface waiting forever.
 
 ## Typing permission after an update
 
-Saxon checks typing access silently at startup and while running. **Grant Access**
-is an explicit action in General settings; **Check Again** refreshes immediately.
-Grant the exact engine bundle reported by the running daemon; an old loose executable or the other profile is a different code identity. Use **Show Engine** to locate the owning engine app for the connected daemon. Enable it in System Settings → Privacy & Security → Device
-Control and Data Access (called Accessibility on older macOS versions).
+Saxon checks typing access silently at startup and while running. In General
+settings, open the privacy pane and turn on **Saxon Engine**. Saxon refreshes its
+status when you return. If macOS still reports denied, expand **Saxon Engine is
+listed but still denied?** and use **Show Saxon Engine in Finder** to locate the
+current bundle. Remove any checked stale entry and add the current engine again;
+an old loose executable or an earlier ad-hoc build has a different code identity.
 
-**Permission Details** shows the daemon's live event-posting authorization and
-executable path. The live check uses `IOHIDCheckAccess`, since the older
-Accessibility and event-posting preflight checks can retain stale results in a
-running process. `~/bin/saxdictationctl permissions` prints this same verdict without
-prompting. The check runs in `saxdictationd`, the process that posts keystrokes;
-granting access to `vozd` cannot grant typing access to the daemon.
+The live typing check uses `IOHIDCheckAccess`, since older Accessibility and
+event-posting preflight checks can retain stale results in a running process.
+`~/bin/saxdictationctl permissions` prints this same verdict without prompting.
+The check runs in `saxdictationd`, the process that posts keystrokes; granting
+access to `vozd` cannot grant typing access to the daemon.
 
 Development builds use ad-hoc signatures. macOS identifies code by its signing
 requirement, not just the displayed app name; an ad-hoc requirement is tied to a
 specific build ([Apple's code-signing requirements](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements)).
 After rebuilding, an old checked entry can remain visible without authorizing
 the replacement binary. **Toggling that entry may preserve its old signing
-requirement.** Remove the stale entry with **−**, use **+** to add the
-engine app shown by **Show Engine**, enable it, and choose **Check Again**.
-If necessary, use **Restart Daemon and Check** when idle. Do not reset all apps'
-permissions. Ordinary relaunches of an unchanged build do not request a new grant.
+requirement.** Remove the stale entry with **−**, use **+** to add the engine
+app shown in Finder, and enable it. Do not reset all apps' permissions. Ordinary
+relaunches of an unchanged build do not request a new grant.
 
 For repeated development builds, set `SAXON_SIGNING_IDENTITY` to an existing
 certificate-backed signing identity for both builds (see [Installation](installation.md)).
@@ -199,13 +199,13 @@ complete transcript when the helper returned word metadata before its top-level
 `text` field. The daemon now parses those fields by their JSON structure, so key
 order does not truncate the result. Rebuild and install the daemon to get this fix.
 
-With **Copy When Done**, the app copies the complete successful transcription to
-the clipboard and keeps it in History. **Paste automatically after copying** in
-General Settings sends ⌘V to the focused app after the copy; it needs the Saxon
-Engine's Accessibility permission. Without that permission, the text remains on
-the clipboard and Saxon reports the paste failure. Selecting Voz uses Voz even
-if a saved Whisper model remains visible in the Models tab; that selection is
-retained for switching back to Whisper.
+With **Copy to Clipboard**, the app copies the complete successful transcription
+to the clipboard and keeps it in History. **Paste When Done** also sends ⌘V to
+the focused app; it needs the Saxon Engine's Accessibility permission. Without
+that permission, the text remains on the clipboard and Saxon reports the paste
+failure. **Type as You Go** needs the same permission. Selecting Voz uses Voz
+even if a saved Whisper model remains visible in the Models tab; that selection
+is retained for switching back to Whisper.
 
 ## Keyboard shortcut copies but does not paste
 

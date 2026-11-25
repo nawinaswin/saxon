@@ -1,4 +1,4 @@
-#include "typing_queue.h"
+#include "output/typing_queue.h"
 #include <cassert>
 #include <chrono>
 #include <condition_variable>

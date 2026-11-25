@@ -1,7 +1,8 @@
-#include "audio_capture.h"
-#include "daemon.h"
-#include "voz_engine.h"
-#include "text_injector.h"
+#include "ipc/json_fields.h"
+#include "session/dictation_session.h"
+#include "audio/audio_capture.h"
+#include "backends/voz/voz_engine.h"
+#include "output/text_injector.h"
 #include <algorithm>
 #include <cassert>
 #include <chrono>
@@ -28,7 +29,9 @@ int main(int argc, char** argv) {
         while (std::getline(std::cin, line)) {
             const auto op = saxon::getJsonValue(line, "op");
             const auto id = saxon::getJsonValue(line, "id");
-            if (op == "download") {
+            if (op == "load") {
+                std::cout << "{\"id\":" << id << ",\"op\":\"load\",\"ok\":true}\n" << std::flush;
+            } else if (op == "download") {
                 if (std::filesystem::path(argv[0]).filename() == "crashing-helper") return 1;
                 std::cout << "{\"op\":\"progress\",\"fraction\":0.5}\n";
                 std::cout << "{\"id\":" << id << ",\"op\":\"download\",\"ok\":true}\n" << std::flush;
@@ -94,16 +97,39 @@ int main(int argc, char** argv) {
     std::string error;
     assert(engine.downloadModel(&error, [&](double fraction) { progress = fraction; }));
     assert(progress == 0.5);
+    assert(!engine.isModelLoaded()); // Downloading is not loading.
+    assert(engine.loadModel(&error));
+    assert(engine.isModelLoaded());
+    engine.checkInactivityTimeout(std::chrono::seconds(0));
+    assert(!engine.isModelLoaded());
+    assert(engine.loadModel(&error));
+    engine.resetInactivityTimer();
+    engine.checkInactivityTimeout(std::chrono::seconds(300));
+    assert(engine.isModelLoaded());
+    engine.unloadModel();
+    assert(!engine.isModelLoaded());
     for (int i = 0; i < 2; ++i) {
         const auto result = engine.transcribe(std::vector<int16_t>(16000, 0), 16000);
         assert(result.success && result.text == "Pipe \"test\" passed café 😀");
         assert(result.duration_ms == 1000);
     }
-    assert(engine.startStreaming(16000, &error));
+    saxon::DictationSession session(capture);
+    assert(session.startStreaming(engine, saxon::TranscriptionOptions{}, &error));
+    engine.checkInactivityTimeout(std::chrono::seconds(0));
+    assert(engine.isModelLoaded()); // Streaming protects the helper.
     engine.stopStreaming();
-    engine.finishStreaming(std::vector<int16_t>(4000, 0));
-    assert(!engine.isStreaming() && engine.typedText() == "Tail included");
+    session.finishStreaming(std::vector<int16_t>(4000, 0));
+    assert(!session.isStreaming() && session.typedText() == "Tail included");
     assert(engine.lastError().empty());
+    // Cancel an unfinished helper session and immediately start another. Old
+    // readers must be retired before the replacement receives a delivery sink.
+    assert(session.startStreaming(engine, saxon::TranscriptionOptions{}, &error));
+    session.cancelStreaming();
+    assert(!engine.isStreaming());
+    assert(session.startStreaming(engine, saxon::TranscriptionOptions{}, &error));
+    engine.stopStreaming();
+    session.finishStreaming(std::vector<int16_t>(4000, 0));
+    assert(session.typedText() == "Tail included" && session.lastError().empty());
     engine.shutdown();
 
     char pattern[] = "/tmp/saxon-voz-test-XXXXXX";

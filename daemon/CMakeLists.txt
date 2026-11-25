@@ -15,31 +15,44 @@ find_package(Threads REQUIRED)
 find_package(SQLite3 REQUIRED)
 
 set(DAEMON_SOURCES
-    src/daemon.cpp
-    src/ipc_server.cpp
-    src/audio_capture.cpp
-    src/audio_device.cpp
-    src/audio_file.cpp
-    src/audio_resampler.cpp
-    src/coreaudio_capture.cpp
-    src/ffmpeg_capture.cpp
-    src/recording_session.cpp
-    src/whisper_engine.cpp
-    src/stream_transcriber.cpp
-    src/text_injector.cpp
-    src/typing_queue.cpp
-    src/clipboard_paste.cpp
-    src/microphone_permission.cpp
-    src/model_manager.cpp
-    src/transcription_store.cpp
-    src/cloud_transcriber.cpp
-    src/voz_engine.cpp
-    src/http_client.cpp
-    src/config.cpp
+    src/app/daemon.cpp
+    src/ipc/json_fields.cpp
+    src/models/disk_usage.cpp
+    src/app/command_support.cpp
+    src/app/commands/recording.cpp
+    src/app/commands/models.cpp
+    src/app/commands/audio.cpp
+    src/app/commands/output.cpp
+    src/app/commands/cloud.cpp
+    src/app/commands/history.cpp
+    src/app/status.cpp
+    src/ipc/ipc_server.cpp
+    src/audio/audio_capture.cpp
+    src/audio/audio_device.cpp
+    src/audio/audio_file.cpp
+    src/audio/audio_resampler.cpp
+    src/audio/coreaudio_capture.cpp
+    src/audio/ffmpeg_capture.cpp
+    src/session/dictation_session.cpp
+    src/backends/recognition_delta.cpp
+    src/providers/transcription_request.cpp
+    src/session/recording_session.cpp
+    src/backends/whisper/whisper_engine.cpp
+    src/backends/whisper/whisper_backend.cpp
+    src/output/text_injector.cpp
+    src/output/typing_queue.cpp
+    src/output/clipboard_paste.cpp
+    src/audio/microphone_permission.cpp
+    src/models/model_manager.cpp
+    src/storage/transcription_store.cpp
+    src/backends/cloud/cloud_transcriber.cpp
+    src/backends/voz/voz_engine.cpp
+    src/providers/http_client.cpp
+    src/config/config.cpp
 )
 
 add_library(saxdictationd_lib STATIC ${DAEMON_SOURCES})
-target_include_directories(saxdictationd_lib PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_include_directories(saxdictationd_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(saxdictationd_lib PRIVATE Threads::Threads SQLite3::SQLite3)
 target_compile_definitions(saxdictationd_lib PRIVATE SAXON_PROFILE_NAME="${SAXON_PROFILE}")
 
@@ -51,7 +64,7 @@ target_compile_definitions(saxdictationd_lib PRIVATE SAXON_PROFILE_NAME="${SAXON
 # keyboard events, whose Accessibility check lives in ApplicationServices.
 if(APPLE)
     enable_language(OBJCXX)
-    target_sources(saxdictationd_lib PRIVATE src/microphone_permission.mm)
+    target_sources(saxdictationd_lib PRIVATE src/audio/microphone_permission.mm)
     set_property(TARGET saxdictationd_lib PROPERTY OBJCXX_STANDARD 20)
     find_library(AVFOUNDATION_FRAMEWORK AVFoundation REQUIRED)
     target_link_libraries(saxdictationd_lib PRIVATE ${AVFOUNDATION_FRAMEWORK})
@@ -91,7 +104,7 @@ if(ENABLE_WHISPER)
     target_link_libraries(saxdictationd_lib PRIVATE ${WHISPER_LIBRARY})
 endif()
 
-add_executable(saxdictationd src/main.cpp)
+add_executable(saxdictationd src/app/main.cpp)
 target_link_libraries(saxdictationd PRIVATE saxdictationd_lib)
 add_executable(saxdictationctl ../scripts/saxdictationctl.cpp)
 target_compile_definitions(saxdictationctl PRIVATE SAXON_PROFILE_NAME="${SAXON_PROFILE}")
@@ -156,6 +169,10 @@ if(BUILD_TESTS)
     target_link_libraries(test_typing_queue PRIVATE saxdictationd_lib)
     target_compile_options(test_typing_queue PRIVATE -UNDEBUG)
     add_test(NAME test_typing_queue COMMAND test_typing_queue)
+    add_executable(test_dictation_session tests/test_dictation_session.cpp)
+    target_link_libraries(test_dictation_session PRIVATE saxdictationd_lib)
+    target_compile_options(test_dictation_session PRIVATE -UNDEBUG)
+    add_test(NAME test_dictation_session COMMAND test_dictation_session)
     set(SAXON_TEST_WHISPER_MODEL "" CACHE FILEPATH "Optional existing Whisper model for real streaming startup regression")
     set(SAXON_TEST_WHISPER_AUDIO "" CACHE FILEPATH "Optional mono 16 kHz s16le speech fixture for real streaming regression")
     if(SAXON_TEST_WHISPER_MODEL)
@@ -177,7 +194,7 @@ if(BUILD_TESTS)
     add_test(NAME test_voz_engine COMMAND test_voz_engine --run-tests)
 
     if(APPLE)
-        add_executable(test_text_injector_permission tests/test_text_injector_permission.cpp src/text_injector.cpp)
+        add_executable(test_text_injector_permission tests/test_text_injector_permission.cpp src/output/text_injector.cpp)
         target_link_libraries(test_text_injector_permission PRIVATE ${APPSERVICES_FRAMEWORK} ${IOKIT_FRAMEWORK})
         target_compile_options(test_text_injector_permission PRIVATE -UNDEBUG)
         add_test(NAME test_text_injector_permission COMMAND test_text_injector_permission)

@@ -46,7 +46,7 @@ Error:
 ## Commands
 
 ### status
-Get current daemon status. `protocol_version` is `1`, `pid` identifies the responding process, `microphone_authorization` is `authorized`, `denied`, `restricted` or `not_determined` (queried silently through AVFoundation), and `downloading_voz` reports an active helper download. Lifecycle scripts refuse replacement while recording, pending audio, loading, transcription or a Voz download is active.
+Get current daemon status. `protocol_version` is `1`, `pid` identifies the responding process, `microphone_authorization` is `authorized`, `denied`, `restricted` or `not_determined` (queried silently through AVFoundation), `keep_mic_warm` is the saved idle-capture preference, `mic_warm_active` reports whether the native input stream is open, and `downloading_voz` reports an active helper download. Lifecycle scripts refuse replacement while recording, pending audio, loading, transcription or a Voz download is active.
 
 **Request:**
 ```json
@@ -63,18 +63,25 @@ Get current daemon status. `protocol_version` is `1`, `pid` identifies the respo
   "selected_model": "whisper-large-v3",
   "model_path": "/path/to/model.bin",
   "warm": true,
+  "keep_mic_warm": false,
+  "mic_warm_active": false,
   "recording": false,
   "cloud_configured": false
 }
 ```
 
-`model` is the model currently resident in memory and is empty when none is
+`model` is the Whisper model currently loaded by Saxon and is empty when none is
 loaded. `selected_model` is the saved preference, which is reported whether or
 not that model is loaded. The two are separate on purpose: `selected_model`
 survives a restart and an unload, while `model` changes as models come and go.
 
 `model_state` is `unloaded`, `loading`, `loaded`, `idle`, `inference`, or
-`unloading`. `idle` means loaded and held warm. `state` is the coarse activity
+`unloading`. `idle` means loaded and held warm by Saxon, not guaranteed physical
+RAM residency. These model identity/state fields describe Whisper; Voz reports
+its own `loaded` and `loading` booleans in `voz`. `warm` is the saved policy for
+the selected local backend. `inactivity_timeout_seconds` reports the saved idle
+timeout, and `memory_pressure` reports elevated macOS memory pressure.
+`state` is the coarse activity
 shown in the menu bar.
 
 `cloud_configured` is `true` when cloud transcription is on, a key is saved, and
@@ -243,7 +250,10 @@ the choice survives and the next transcription simply loads it again.
 
 ### set_warm_mode
 
-Enable or disable warm mode.
+Enable or disable warm mode for the selected local engine, and persist the
+preference. Enabling loads the model without synthetic inference. A failed or
+busy load returns an error instead of enabling warmth. Disabling starts a fresh
+inactivity countdown. The reply contains the updated status fields.
 
 **Request:**
 ```json
@@ -257,8 +267,54 @@ Enable or disable warm mode.
 
 **Response:**
 ```json
-{"ok": true}
+{"ok": true, "warm": true, "inactivity_timeout_seconds": 300}
 ```
+
+### eject_model
+
+Persist warmth off and immediately release both local models/helpers. The model
+selection and files are retained. Refused while recording, transcribing, or
+another model operation is in progress. A config-write failure leaves both the
+preference and loaded model unchanged. Returns updated status.
+
+```json
+{"command": "eject_model"}
+```
+
+### set_automatic_memory_management
+
+Enable or disable automatic model memory management for both Whisper and Voz.
+The saved `model_management.automatic_memory_management` setting defaults to
+`true` when absent and is reported as `automatic_memory_management` in status.
+Returns updated status; a failed config write leaves the previous value active.
+
+```json
+{"command": "set_automatic_memory_management", "params": {"enabled": false}}
+```
+
+When disabled, Saxon skips inactivity and memory-pressure unloading and does not
+block warm-model loading under memory pressure. Loaded models remain available
+across transcriptions. This setting does not load a model or change the selected
+model or Keep Model Warm preference. Explicit unloading, Eject, model/engine
+switching, and shutdown still release models. Enabling it again starts a fresh
+idle countdown and resumes memory-pressure handling.
+
+### set_inactivity_timeout
+
+Set the saved idle timeout for both local engines, in whole seconds from 60 to
+3600. Changing it restarts the countdown. Keep Model Warm suppresses idle
+unloading of the selected local engine. The timeout has no effect while automatic
+model memory management is disabled. Returns updated status.
+
+```json
+{"command": "set_inactivity_timeout", "params": {"seconds": 300}}
+```
+
+With automatic model memory management enabled, macOS memory pressure can release
+an idle model even with warmth enabled. This
+does not turn off the saved preference or automatically reload the model when
+pressure clears; real dictation or an explicit load is needed. Inference,
+recording, and model operations are never interrupted by the maintenance pass.
 
 ### list_models
 
@@ -467,6 +523,22 @@ macOS is routing to, which is the one used when `input_device` is empty.
 
 Devices that cannot record are omitted, so every listed entry is usable.
 
+### request_microphone_access
+
+Request the macOS microphone prompt when authorization is `not_determined`.
+This does not begin recording. If access was denied previously, the user must
+change it in System Settings.
+
+**Request:**
+```json
+{"command": "request_microphone_access"}
+```
+
+**Response:**
+```json
+{"ok": true, "microphone_authorization": "not_determined"}
+```
+
 ### set_input_device
 
 Choose the microphone to record from. An empty `id` follows the system default,
@@ -493,6 +565,22 @@ saved choice is left as it was.
 
 To see the ids, run `saxdictationctl list-audio-devices` or call
 `list_audio_devices` first.
+
+### set_keep_mic_warm
+
+Keep the native CoreAudio input stream open between recordings. Audio received
+while idle is discarded. This requires existing microphone authorization and
+is saved as `audio.keep_mic_warm`; the daemon restores it at launch without
+showing a permission prompt. `mic_warm_active` reports whether the stream is
+currently open. The setting is off by default.
+
+**Request:**
+```json
+{"command": "set_keep_mic_warm", "params": {"enabled": true}}
+```
+
+**Response:** the updated `status` object, including `keep_mic_warm` and
+`mic_warm_active`.
 
 ### get_recording
 

@@ -18,31 +18,35 @@
 		100010 /* CursorOverlayWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200013 /* CursorOverlayWindow.swift */; };
 		100011 /* CursorOverlayManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200014 /* CursorOverlayManager.swift */; };
 		100014 /* AnimatedMenuBarIcon.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200017 /* AnimatedMenuBarIcon.swift */; };
-		100012 /* record2.gif in Resources */ = {isa = PBXBuildFile; fileRef = 200015 /* record2.gif */; };
-		100013 /* transcribe2.gif in Resources */ = {isa = PBXBuildFile; fileRef = 200016 /* transcribe2.gif */; };
 		100015 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 200007 /* Assets.xcassets */; };
 		100016 /* CloudTranscriptionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200018 /* CloudTranscriptionView.swift */; };
+		100017 /* model_loading1.gif in Resources */ = {isa = PBXBuildFile; fileRef = 200019 /* model_loading1.gif */; };
+		100018 /* model_loading_static.png in Resources */ = {isa = PBXBuildFile; fileRef = 200020 /* model_loading_static.png */; };
+		100019 /* transcribe5.gif in Resources */ = {isa = PBXBuildFile; fileRef = 200021 /* transcribe5.gif */; };
+		100022 /* record5.gif in Resources */ = {isa = PBXBuildFile; fileRef = 200022 /* record5.gif */; };
 		/* End PBXBuildFile section */
 
 		/* Begin PBXFileReference section */
-		200001 /* Saxon.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Saxon.swift; sourceTree = "<group>"; };
-		200002 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
-		200003 /* DaemonClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DaemonClient.swift; sourceTree = "<group>"; };
-		200004 /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
-		200005 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
-		200006 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		200001 /* Saxon.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/Saxon.swift; sourceTree = "<group>"; };
+		200002 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBar/ContentView.swift; sourceTree = "<group>"; };
+		200003 /* DaemonClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IPC/DaemonClient.swift; sourceTree = "<group>"; };
+		200004 /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/AppState.swift; sourceTree = "<group>"; };
+		200005 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IPC/Models.swift; sourceTree = "<group>"; };
+		200006 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Settings/SettingsView.swift; sourceTree = "<group>"; };
 		200007 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcassets; path = Assets.xcassets; sourceTree = "<group>"; };
 		200008 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		200009 /* Saxon.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Saxon.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		200010 /* ModelManagementView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelManagementView.swift; sourceTree = "<group>"; };
-		200011 /* HistoryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoryView.swift; sourceTree = "<group>"; };
-		200012 /* AnimatedGIFView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnimatedGIFView.swift; sourceTree = "<group>"; };
-		200013 /* CursorOverlayWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CursorOverlayWindow.swift; sourceTree = "<group>"; };
-		200014 /* CursorOverlayManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CursorOverlayManager.swift; sourceTree = "<group>"; };
-		200015 /* record2.gif */ = {isa = PBXFileReference; lastKnownFileType = image.gif; path = ../../../assets/record2.gif; sourceTree = "<group>"; };
-		200016 /* transcribe2.gif */ = {isa = PBXFileReference; lastKnownFileType = image.gif; path = ../../../assets/transcribe2.gif; sourceTree = "<group>"; };
-		200017 /* AnimatedMenuBarIcon.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnimatedMenuBarIcon.swift; sourceTree = "<group>"; };
-		200018 /* CloudTranscriptionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudTranscriptionView.swift; sourceTree = "<group>"; };
+		200010 /* ModelManagementView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Settings/ModelManagementView.swift; sourceTree = "<group>"; };
+		200011 /* HistoryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = History/HistoryView.swift; sourceTree = "<group>"; };
+		200012 /* AnimatedGIFView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Shared/AnimatedGIFView.swift; sourceTree = "<group>"; };
+		200013 /* CursorOverlayWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Overlay/CursorOverlayWindow.swift; sourceTree = "<group>"; };
+		200014 /* CursorOverlayManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Overlay/CursorOverlayManager.swift; sourceTree = "<group>"; };
+		200017 /* AnimatedMenuBarIcon.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBar/AnimatedMenuBarIcon.swift; sourceTree = "<group>"; };
+		200018 /* CloudTranscriptionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Settings/CloudTranscriptionView.swift; sourceTree = "<group>"; };
+		200019 /* model_loading1.gif */ = {isa = PBXFileReference; lastKnownFileType = image.gif; path = ../../../assets/model_loading1.gif; sourceTree = "<group>"; };
+		200020 /* model_loading_static.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = ../../../assets/model_loading_static.png; sourceTree = "<group>"; };
+		200021 /* transcribe5.gif */ = {isa = PBXFileReference; lastKnownFileType = image.gif; path = ../../../assets/transcribe5.gif; sourceTree = "<group>"; };
+		200022 /* record5.gif */ = {isa = PBXFileReference; lastKnownFileType = image.gif; path = ../../../assets/record5.gif; sourceTree = "<group>"; };
 		/* End PBXFileReference section */
 
 		/* Begin PBXGroup section */
@@ -72,8 +76,10 @@
 				200018,
 				200007,
 				200008,
-				200015,
-				200016,
+				200019,
+				200020,
+				200021,
+				200022,
 			);
 			path = Saxon;
 			sourceTree = "<group>";
@@ -136,8 +142,10 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				100012,
-				100013,
+				100017,
+				100018,
+				100019,
+				100022,
 				100015,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

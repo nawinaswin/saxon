@@ -13,7 +13,7 @@ import Voz
 // mono PCM. Responses echo the request's `id`. Lines with no `id` are
 // events: download progress and live transcription updates.
 //
-// Ops: ping, status, download, transcribe, live_start, live_append
+// Ops: ping, status, load, download, transcribe, live_start, live_append
 // (no response), live_finish, stop.
 
 private struct Request {
@@ -207,6 +207,18 @@ private final class VozDHelper: @unchecked Sendable {
                          "sample_rate": voz?.sampleRate ?? 0])
         case "download":
             await download(request)
+        case "load":
+            guard Voz.isDownloaded(cacheRoot: cacheRoot) else {
+                output.send(["id": request.id, "op": "load", "ok": false,
+                             "error": "Download the Voz model before enabling Keep Model Warm"])
+                return
+            }
+            do {
+                _ = try await loadVoz()
+                output.send(["id": request.id, "op": "load", "ok": true])
+            } catch {
+                output.send(["id": request.id, "op": "load", "ok": false, "error": "\(error)"])
+            }
         case "transcribe":
             await transcribe(request)
         case "live_start":

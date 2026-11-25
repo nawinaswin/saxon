@@ -13,6 +13,12 @@ bad_status = False
 bad_models = False
 activity = "ready"
 stream_error = ""
+warm = False
+loaded = True
+inactivity_timeout = 300
+fail_warm = False
+automatic_memory_management = True
+fail_memory_management = False
 
 with socket.socket(socket.AF_UNIX) as server:
     server.bind(sys.argv[1])
@@ -32,9 +38,33 @@ with socket.socket(socket.AF_UNIX) as server:
             elif command == "test_recording": activity = "recording"
             elif command == "test_ready": activity = "ready"; stream_error = ""
             elif command == "test_stream_error": stream_error = "Typing permission was revoked"
+            elif command == "test_fail_warm": fail_warm = True
+            elif command == "test_allow_warm": fail_warm = False
+            elif command == "test_fail_memory_management": fail_memory_management = True
+            elif command == "test_allow_memory_management": fail_memory_management = False
+            elif command == "set_automatic_memory_management":
+                if fail_memory_management:
+                    response = {"ok": False, "error": "config_write_failed", "message": "Could not save memory management"}
+                else:
+                    automatic_memory_management = request["params"]["enabled"]
+                    response["automatic_memory_management"] = automatic_memory_management
+            elif command == "set_warm_mode":
+                if fail_warm: response = {"ok": False, "error": "model_load_failed", "message": "Could not load the model"}
+                else:
+                    warm = request["params"]["enabled"]
+                    if warm: loaded = True
+                    response["warm"] = warm
+            elif command == "eject_model":
+                warm = loaded = False
+                response.update(warm=False, model_state="unloaded", model="")
+            elif command == "set_inactivity_timeout":
+                inactivity_timeout = request["params"]["seconds"]
+                response["inactivity_timeout_seconds"] = inactivity_timeout
             elif command == "status":
                 response = {"ok": True, "state": activity, "recording": activity == "recording",
-                            "model_state": "inference" if activity == "recording" else "idle",
+                            "model_state": "inference" if activity == "recording" else ("idle" if loaded else "unloaded"),
+                            "warm": warm, "inactivity_timeout_seconds": inactivity_timeout,
+                            "automatic_memory_management": automatic_memory_management,
                             "stream_error": stream_error, "output_mode": mode,
                             "injection_available": granted}
                 if bad_status: response["output_mode"] = 42

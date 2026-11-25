@@ -1,7 +1,9 @@
-#include "daemon.h"
-#include "whisper_engine.h"
-#include "text_injector.h"
-#include "stream_transcriber.h"
+#include "ipc/json_fields.h"
+#include "session/dictation_session.h"
+#include "app/daemon.h"
+#include "backends/whisper/whisper_engine.h"
+#include "output/text_injector.h"
+#include "backends/whisper/whisper_backend.h"
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -23,6 +25,7 @@ std::mutex engine_mutex;
 std::condition_variable engine_changed;
 bool block_load = false;
 bool load_entered = false;
+bool fail_load = false;
 bool block_inference = false;
 bool inference_entered = false;
 bool fail_inference = false;
@@ -77,8 +80,8 @@ bool WhisperEngine::loadModel(const std::string& path, int threads) {
     engine_changed.wait(lock, [] { return !block_load; });
     model_path_ = path;
     threads_ = threads;
-    loaded_ = true;
-    return true;
+    loaded_ = !fail_load;
+    return loaded_;
 }
 bool WhisperEngine::unloadModel() { assert(!streaming); loaded_ = false; return true; }
 bool WhisperEngine::isLoaded() const { return loaded_; }
@@ -134,7 +137,8 @@ struct Fixture {
     std::string directory;
     std::string config_path;
     saxon::Daemon daemon;
-    Fixture(bool type_mode = false) {
+    Fixture(bool type_mode = false, int inactivity_timeout = 300) {
+        fail_load = false;
         allow_streaming = type_mode;
         fail_typing = fail_stream_decode = block_stream_decode = stream_entered = false;
         typed_text.clear();
@@ -143,6 +147,7 @@ struct Fixture {
         char* created = mkdtemp(pattern);
         assert(created);
         directory = created;
+        std::filesystem::create_symlink(executable, directory + "/voz-helper");
         const auto capture_executable = type_mode ? directory + "/delayed-pcm" : executable;
         if (type_mode) std::filesystem::create_symlink(executable, capture_executable);
         config_path = directory + "/config.json";
@@ -153,7 +158,9 @@ struct Fixture {
                << capture_executable
                << "\"},\"database_path\":\"" << directory
                << "/history.db\",\"model_dir\":\"" << directory << "\",\"transcription\":{\"output_mode\":\""
-               << (type_mode ? "stream" : "clipboard") << "\",\"stream_chunk_ms\":200}}";
+               << (type_mode ? "stream" : "clipboard") << "\",\"stream_chunk_ms\":200},"
+               << "\"model_management\":{\"inactivity_timeout_seconds\":" << inactivity_timeout << "},"
+               << "\"voz\":{\"helper_path\":\"" << directory << "/voz-helper\"}}";
         config.close();
         // The daemon refuses to load a model whose file is absent, which is the
         // situation a real installation is in once a model is downloaded.
@@ -178,17 +185,18 @@ struct Fixture {
             std::string("{\"command\":\"set_warm_mode\",\"params\":{\"enabled\":") +
             (enabled ? "true" : "false") + "}}");
     }
-    // Warm mode is read from the config at startup, so a restart test has to
-    // put it there rather than flip the running switch.
+    std::string automaticMemoryManagement(bool enabled) {
+        return daemon.handleCommand(
+            std::string("{\"command\":\"set_automatic_memory_management\",\"params\":{\"enabled\":") +
+            (enabled ? "true" : "false") + "}}");
+    }
     void enableWarmModeOnDisk() {
-        std::ifstream in(config_path);
-        std::string json((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        json.insert(json.find_last_of('}'), ",\"model_management\":{\"warm_mode\":true}");
-        std::ofstream out(config_path, std::ios::trunc);
-        out << json;
+        assert(saxon::Config::updateSetting(config_path, "model_management", "warm_mode", "true"));
     }
 };
 
+// Subprocess startup can outlast the backend's initial grace period under load.
+// Tests requiring pending audio wait for that precondition explicitly.
 std::string waitForAudio(Fixture& fixture) {
     const auto deadline = std::chrono::steady_clock::now() + 2s;
     while (true) {
@@ -206,6 +214,7 @@ void test_capture_without_model_and_retry() {
     expectOk(f.call("start_recording"));
     assert(has(f.call("status"), "\"recording\":true"));
     assert(has(f.call("transcribe_recording"), "recording_in_progress"));
+    waitForAudio(f);
     expectOk(f.call("stop_capture"));
     assert(inference_calls == calls_before);
     assert(has(f.call("status"), "\"pending_recording\":true"));
@@ -249,6 +258,7 @@ void test_capture_diagnostics_survive_stop_and_discard() {
     assert(saxon::getJsonInt(status, "session_id", 0) == session);
     expectOk(f.call("start_recording"));
     assert(saxon::getJsonInt(f.call("status"), "session_id", 0) == session + 1);
+    waitForAudio(f);
     expectOk(f.call("stop_capture"));
 }
 
@@ -267,6 +277,7 @@ void test_capture_logs_only_transitions() {
     f.daemon.logCaptureDiagnostics();
     f.daemon.logCaptureDiagnostics();
     assert(logs.str() == started_log);
+    waitForAudio(f);
     expectOk(f.call("stop_capture"));
     const auto stopped_log = logs.str();
     assert(stopped_log.size() > started_log.size());
@@ -294,7 +305,12 @@ void test_capture_during_model_loading() {
     auto capture = std::async(std::launch::async, [&] {
         auto status = f.call("status");
         assert(has(status, "\"model_state\":\"loading\""));
+        assert(has(f.warm(true), "model_busy"));
+        f.daemon.maintainModels(true);
+        assert(has(f.call("status"), "\"model_state\":\"loading\""));
+        f.daemon.maintainModels(false);
         expectOk(f.call("start_recording"));
+        waitForAudio(f);
         expectOk(f.call("stop_capture"));
         assert(has(f.call("transcribe_recording"), "model_busy"));
         return f.call("status");
@@ -315,6 +331,7 @@ void test_failed_transcription_keeps_audio() {
     Fixture f;
     expectOk(f.load());
     expectOk(f.call("start_recording"));
+    waitForAudio(f);
     expectOk(f.call("stop_capture"));
     auto original_status = f.call("status");
     fail_inference = true;
@@ -337,6 +354,7 @@ void test_model_unload_does_not_stop_capture() {
     assert(has(f.call("status"), "\"recording\":true"));
     // Unloading frees memory but leaves the selection alone, so the legacy stop
     // reloads the model rather than refusing to transcribe.
+    waitForAudio(f);
     expectOk(f.call("stop_recording"));
     auto status = f.call("status");
     assert(has(status, "\"recording\":false"));
@@ -344,6 +362,7 @@ void test_model_unload_does_not_stop_capture() {
     expectOk(f.call("discard_recording"));
     expectOk(f.load());
     expectOk(f.call("start_recording"));
+    waitForAudio(f);
     expectOk(f.call("stop_recording"));
     assert(has(f.call("status"), "\"pending_recording\":false"));
 }
@@ -396,6 +415,7 @@ void test_transcription_loads_the_selected_model() {
     Fixture f;
     expectOk(f.select("tiny"));
     expectOk(f.call("start_recording"));
+    waitForAudio(f);
     expectOk(f.call("stop_capture"));
     int calls_before = inference_calls;
     // The model was never loaded, and transcription loads it on the way through.
@@ -406,6 +426,7 @@ void test_transcription_loads_the_selected_model() {
     // With nothing selected there is nothing to load, so it still fails.
     expectOk(f.select(""));
     expectOk(f.call("start_recording"));
+    waitForAudio(f);
     expectOk(f.call("stop_capture"));
     calls_before = inference_calls;
     assert(has(f.call("transcribe_recording"), "model_not_loaded"));
@@ -427,7 +448,7 @@ void test_warm_mode_loads_the_selection() {
     assert(has(status, "\"model_state\":\"idle\""));
 
     // And it comes back on its own after a restart, with no client involved.
-    f.enableWarmModeOnDisk();
+    assert(saxon::Config::load(f.config_path).model_management.warm_mode);
     saxon::Daemon restarted;
     assert(restarted.initialize(f.config_path));
     status = restarted.handleCommand("{\"command\":\"status\"}");
@@ -449,10 +470,233 @@ void test_warm_mode_does_not_load_without_a_selection() {
     restarted.stop();
 }
 
+void test_warm_failures_and_persistence_rollback() {
+    Fixture f;
+    assert(has(f.warm(true), "model_load_failed"));
+    expectOk(f.select("tiny"));
+    fail_load = true;
+    assert(has(f.warm(true), "model_load_failed"));
+    fail_load = false;
+    assert(has(f.call("status"), "\"warm\":false"));
+    assert(!saxon::Config::load(f.config_path).model_management.warm_mode);
+    // An unwritable configuration must roll back a newly loaded model too.
+    std::filesystem::rename(f.config_path, f.config_path + ".saved");
+    assert(has(f.warm(true), "config_write_failed"));
+    assert(has(f.call("status"), "\"model_state\":\"unloaded\""));
+    std::filesystem::rename(f.config_path + ".saved", f.config_path);
+    expectOk(f.warm(true));
+    std::filesystem::rename(f.config_path, f.config_path + ".saved");
+    assert(has(f.warm(false), "config_write_failed"));
+    assert(has(f.call("eject_model"), "config_write_failed"));
+    assert(has(f.call("status"), "\"warm\":true"));
+    assert(has(f.call("status"), "\"model_state\":\"idle\""));
+    std::filesystem::rename(f.config_path + ".saved", f.config_path);
+}
+
+void test_idle_policy_eject_and_memory_pressure() {
+    Fixture f(false, 1);
+    expectOk(f.select("tiny"));
+    expectOk(f.warm(true));
+    saxon::Daemon pressured_start;
+    assert(pressured_start.initialize(f.config_path, false, true));
+    const auto startup_status = pressured_start.handleCommand("{\"command\":\"status\"}");
+    assert(has(startup_status, "\"warm\":true") && has(startup_status, "\"model_state\":\"unloaded\""));
+    pressured_start.stop();
+    std::this_thread::sleep_for(1100ms);
+    f.daemon.maintainModels();
+    assert(has(f.call("status"), "\"model_state\":\"idle\""));
+    expectOk(f.warm(false));
+    f.daemon.maintainModels(); // Turning off starts a fresh countdown.
+    assert(has(f.call("status"), "\"model_state\":\"loaded\""));
+    std::this_thread::sleep_for(1100ms);
+    f.daemon.maintainModels();
+    assert(has(f.call("status"), "\"model_state\":\"unloaded\""));
+    expectOk(f.warm(true));
+    expectOk(f.call("start_recording"));
+    f.daemon.maintainModels(true);
+    assert(has(f.call("status"), "\"model_state\":\"idle\""));
+    assert(has(f.call("eject_model"), "model_busy"));
+    waitForAudio(f);
+    expectOk(f.call("stop_capture"));
+    f.daemon.maintainModels(true);
+    assert(has(f.call("status"), "\"model_state\":\"unloaded\""));
+    assert(has(f.call("status"), "\"warm\":true"));
+    f.daemon.maintainModels(false);
+    assert(has(f.call("status"), "\"model_state\":\"unloaded\"")); // No reload loop.
+    expectOk(f.call("transcribe_recording")); // Real use loads it again.
+    assert(has(f.call("status"), "\"model_state\":\"idle\""));
+    expectOk(f.call("eject_model"));
+    assert(has(f.call("status"), "\"warm\":false"));
+    assert(has(f.call("status"), "\"selected_model\":\"tiny\""));
+    assert(has(f.call("status"), "\"model_state\":\"unloaded\""));
+    assert(!saxon::Config::load(f.config_path).model_management.warm_mode);
+    saxon::Daemon restarted;
+    assert(restarted.initialize(f.config_path));
+    assert(has(restarted.handleCommand("{\"command\":\"status\"}"), "\"model_state\":\"unloaded\""));
+    restarted.stop();
+}
+
+void test_automatic_memory_management_keeps_models_after_transcription() {
+    Fixture f(false, 0);
+    assert(has(f.call("status"), "\"automatic_memory_management\":true"));
+    expectOk(f.automaticMemoryManagement(false));
+    // Disabling the policy does not load a model or change warmth/selection.
+    assert(has(f.call("status"), "\"model_state\":\"unloaded\""));
+    assert(has(f.call("status"), "\"warm\":false"));
+    expectOk(f.select("tiny"));
+    expectOk(f.call("start_recording"));
+    waitForAudio(f);
+    expectOk(f.call("stop_capture"));
+    expectOk(f.call("transcribe_recording"));
+    f.daemon.maintainModels(); // An expired idle timeout must be ignored.
+    assert(has(f.call("status"), "\"model_state\":\"loaded\""));
+    f.daemon.maintainModels(true);
+    assert(has(f.call("status"), "\"model_state\":\"loaded\""));
+    assert(has(f.call("status"), "\"memory_pressure\":true"));
+    assert(!saxon::Config::load(f.config_path).model_management.automatic_memory_management);
+
+    // Warm startup and explicit warming also ignore the disabled pressure policy.
+    expectOk(f.warm(true));
+    saxon::Daemon restarted;
+    assert(restarted.initialize(f.config_path, false, true));
+    restarted.maintainModels(true);
+    auto status = restarted.handleCommand("{\"command\":\"status\"}");
+    assert(has(status, "\"automatic_memory_management\":false"));
+    assert(has(status, "\"model_state\":\"idle\""));
+    restarted.stop();
+    expectOk(f.call("eject_model"));
+    assert(has(f.call("status"), "\"model_state\":\"unloaded\""));
+    expectOk(f.load());
+    expectOk(f.call("unload_model"));
+    assert(has(f.call("status"), "\"model_state\":\"unloaded\""));
+    expectOk(f.load());
+    expectOk(f.automaticMemoryManagement(true));
+    f.daemon.maintainModels();
+    assert(has(f.call("status"), "\"model_state\":\"unloaded\""));
+    assert(saxon::Config::load(f.config_path).model_management.automatic_memory_management);
+}
+
+void test_automatic_memory_management_voz() {
+    Fixture f(false, 0);
+    expectOk(f.daemon.handleCommand("{\"command\":\"set_engine\",\"params\":{\"engine\":\"voz\"}}"));
+    expectOk(f.automaticMemoryManagement(false));
+    f.daemon.maintainModels(true);
+    expectOk(f.warm(true));
+    saxon::Daemon restarted;
+    assert(restarted.initialize(f.config_path, false, true));
+    restarted.maintainModels(true);
+    assert(has(restarted.handleCommand("{\"command\":\"status\"}"), "\"loaded\":true"));
+    restarted.stop();
+    expectOk(f.warm(false));
+    f.daemon.maintainModels();
+    assert(has(f.call("status"), "\"loaded\":true"));
+    f.daemon.maintainModels(true);
+    assert(has(f.call("status"), "\"loaded\":true"));
+    expectOk(f.automaticMemoryManagement(true));
+    f.daemon.maintainModels();
+    assert(has(f.call("status"), "\"loaded\":false"));
+    expectOk(f.automaticMemoryManagement(false));
+    expectOk(f.warm(true));
+    expectOk(f.call("eject_model"));
+    assert(has(f.call("status"), "\"loaded\":false"));
+    assert(has(f.call("status"), "\"automatic_memory_management\":false"));
+    expectOk(f.warm(true));
+    expectOk(f.automaticMemoryManagement(true));
+    f.daemon.maintainModels(true); // Pressure unloading resumes even with warmth on.
+    assert(has(f.call("status"), "\"loaded\":false"));
+    assert(has(f.call("status"), "\"warm\":true"));
+}
+
+void test_automatic_memory_management_restarts_idle_countdown() {
+    for (const std::string engine : {"whisper", "voz"}) {
+        Fixture f(false, 1);
+        expectOk(f.select("tiny"));
+        expectOk(f.daemon.handleCommand("{\"command\":\"set_engine\",\"params\":{\"engine\":\"" + engine + "\"}}"));
+        expectOk(f.warm(true));
+        expectOk(f.warm(false));
+        expectOk(f.automaticMemoryManagement(false));
+        std::this_thread::sleep_for(1100ms);
+        expectOk(f.automaticMemoryManagement(true));
+        f.daemon.maintainModels();
+        const auto resident = engine == "voz" ? "\"loaded\":true" : "\"model_state\":\"loaded\"";
+        assert(has(f.call("status"), resident));
+        std::this_thread::sleep_for(1100ms);
+        f.daemon.maintainModels();
+        assert(!has(f.call("status"), resident));
+    }
+}
+
+void test_automatic_memory_management_validation_and_save_failure() {
+    Fixture f;
+    assert(has(f.call("set_automatic_memory_management"), "invalid_params"));
+    for (const auto& value : {"null", "1", "\"invalid\""}) {
+        assert(has(f.daemon.handleCommand(std::string("{\"command\":\"set_automatic_memory_management\",\"params\":{\"enabled\":") + value + "}}"), "invalid_params"));
+    }
+    for (const bool enabled : {false, true}) {
+        std::filesystem::rename(f.config_path, f.config_path + ".saved");
+        assert(has(f.automaticMemoryManagement(enabled), "config_write_failed"));
+        assert(has(f.call("status"), enabled ? "\"automatic_memory_management\":false" : "\"automatic_memory_management\":true"));
+        std::filesystem::rename(f.config_path + ".saved", f.config_path);
+        assert(saxon::Config::load(f.config_path).model_management.automatic_memory_management == !enabled);
+        expectOk(f.automaticMemoryManagement(enabled));
+    }
+}
+
+void test_timeout_setting_and_voz_policy() {
+    Fixture f(false, 0);
+    auto engine = [&](const std::string& name) {
+        return f.daemon.handleCommand("{\"command\":\"set_engine\",\"params\":{\"engine\":\"" + name + "\"}}");
+    };
+    expectOk(f.select("tiny"));
+    expectOk(engine("voz"));
+    expectOk(f.warm(true));
+    auto status = f.call("status");
+    assert(has(status, "\"loaded\":true") && has(status, "\"model\":\"\""));
+    f.daemon.maintainModels(); // Zero timeout must still respect warmth.
+    assert(has(f.call("status"), "\"loaded\":true"));
+    saxon::Daemon restarted;
+    assert(restarted.initialize(f.config_path));
+    assert(has(restarted.handleCommand("{\"command\":\"status\"}"), "\"loaded\":true"));
+    restarted.stop();
+    expectOk(f.warm(false));
+    f.daemon.maintainModels();
+    assert(has(f.call("status"), "\"loaded\":false"));
+    expectOk(f.warm(true));
+    fail_load = true;
+    assert(has(engine("whisper"), "model_load_failed"));
+    fail_load = false;
+    assert(saxon::Config::load(f.config_path).transcription.engine == "voz");
+    assert(has(f.call("status"), "\"loaded\":true"));
+    f.daemon.maintainModels(true);
+    assert(has(f.call("status"), "\"loaded\":false"));
+    f.daemon.maintainModels(false);
+    assert(has(f.call("status"), "\"loaded\":false"));
+    expectOk(f.warm(true));
+    expectOk(engine("whisper"));
+    assert(has(f.call("status"), "\"model\":\"tiny\""));
+    assert(has(f.call("status"), "\"loaded\":false"));
+    expectOk(engine("voz")); // Switching back must retain working retirement.
+    assert(has(f.call("status"), "\"loaded\":true"));
+    assert(has(f.call("status"), "\"model\":\"\""));
+    expectOk(f.call("eject_model"));
+    assert(has(f.call("status"), "\"loaded\":false"));
+    for (const auto& seconds : {"0", "59", "3601", "1.5", "null"}) {
+        assert(has(f.daemon.handleCommand(std::string("{\"command\":\"set_inactivity_timeout\",\"params\":{\"seconds\":") + seconds + "}}"), "invalid_params"));
+    }
+    expectOk(f.daemon.handleCommand("{\"command\":\"set_inactivity_timeout\",\"params\":{\"seconds\":600}}"));
+    assert(saxon::Config::load(f.config_path).model_management.inactivity_timeout_seconds == 600);
+    assert(has(f.call("status"), "\"inactivity_timeout_seconds\":600"));
+    expectOk(f.warm(true));
+    expectOk(f.warm(false));
+    f.daemon.maintainModels();
+    assert(has(f.call("status"), "\"loaded\":true"));
+}
+
 void test_inference_protects_pending_audio() {
     Fixture f;
     expectOk(f.load());
     expectOk(f.call("start_recording"));
+    waitForAudio(f);
     expectOk(f.call("stop_capture"));
     {
         std::lock_guard<std::mutex> lock(engine_mutex);
@@ -465,6 +709,11 @@ void test_inference_protects_pending_audio() {
         assert(engine_changed.wait_for(lock, 2s, [] { return inference_entered; }));
     }
     assert(has(f.call("status"), "\"state\":\"transcribing\""));
+    f.daemon.maintainModels(true);
+    assert(has(f.warm(true), "model_busy"));
+    assert(has(f.call("eject_model"), "model_busy"));
+    assert(has(f.call("status"), "\"model_state\":\"inference\""));
+    f.daemon.maintainModels(false);
     assert(has(f.call("discard_recording"), "transcription_in_progress"));
     assert(has(f.call("unload_model"), "model_busy"));
     assert(has(f.call("start_recording"), "recording_pending"));
@@ -587,24 +836,32 @@ void test_slow_decoder_drains_backlog_with_overlap() {
     saxon::WhisperEngine engine;
     assert(engine.loadModel("test"));
     saxon::AudioCapture capture(saxon::AudioCaptureConfig{});
-    saxon::StreamTranscriber driver(engine, capture);
-    saxon::WhisperConfig whisper;
-    saxon::OutputModeConfig output;
-    output.output_mode = "stream";
+    saxon::WhisperBackend driver(engine, capture);
+    saxon::DictationSession session(capture);
+    saxon::TranscriptionOptions options;
     std::string error;
-    assert(driver.start(whisper, output, 16000, &error));
+    assert(session.startStreaming(driver, options, &error));
     driver.stopPumping();
     // Release after a decoder stall: all 23 seconds must be visited with at
     // least five seconds of overlap, not just the most recent ten seconds.
-    const auto result = driver.pump(std::vector<int16_t>(23 * 16000, 100), true);
-    assert(result.error.empty() && typed_text == "hello world.");
+    session.finishStreaming(std::vector<int16_t>(23 * 16000, 100));
+    assert(session.lastError().empty() && typed_text == "hello world.");
     assert(stream_sample_counts == std::vector<size_t>({5 * 16000, 10 * 16000,
         15 * 16000, 20 * 16000, 23 * 16000}));
     assert(final_passes == 1);
-    driver.stop();
+    session.cancelStreaming();
 }
 
 int main(int argc, char* argv[]) {
+    if (std::filesystem::path(argv[0]).filename() == "voz-helper") {
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            const auto op = saxon::getJsonValue(line, "op");
+            assert(op == "load"); // Warming must never request fake inference.
+            std::cout << "{\"op\":\"load\",\"ok\":true}\n" << std::flush;
+        }
+        return 0;
+    }
     if (argc > 1) {
         // Fake FFmpeg: stream known PCM until AudioCapture terminates/reaps us.
         if (std::string(argv[0]).find("delayed-pcm") != std::string::npos)
@@ -631,5 +888,12 @@ int main(int argc, char* argv[]) {
     test_transcription_loads_the_selected_model();
     test_warm_mode_loads_the_selection();
     test_warm_mode_does_not_load_without_a_selection();
+    test_warm_failures_and_persistence_rollback();
+    test_idle_policy_eject_and_memory_pressure();
+    test_automatic_memory_management_keeps_models_after_transcription();
+    test_automatic_memory_management_voz();
+    test_automatic_memory_management_restarts_idle_countdown();
+    test_automatic_memory_management_validation_and_save_failure();
+    test_timeout_setting_and_voz_policy();
     std::cout << "Recording/model independence tests passed\n";
 }

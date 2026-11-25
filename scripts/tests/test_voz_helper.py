@@ -4,9 +4,11 @@ Usage: python3 scripts/tests/test_voz_helper.py 'build/dev/Saxon Dev.app/Content
 The optional sample must be mono 16-bit PCM; only its first eight seconds run.
 """
 import json
+import os
 import select
 import subprocess
 import sys
+import tempfile
 import time
 import wave
 
@@ -60,3 +62,15 @@ finally:
     except subprocess.TimeoutExpired:
         helper.kill()
         helper.wait()
+
+# Preloading must neither download nor run inference when the cache is empty.
+with tempfile.TemporaryDirectory(prefix="saxon-voz-load-") as cache:
+    result = subprocess.run([sys.argv[1]], input='{"id":10,"op":"load"}\n{"id":11,"op":"status"}\n',
+                            text=True, capture_output=True, timeout=15,
+                            env=dict(os.environ, SAXON_VOZ_CACHE_ROOT=cache))
+    assert result.returncode == 0, result.stderr
+    replies = {reply.get("id"): reply for reply in map(json.loads, result.stdout.splitlines())}
+    assert replies[10]["ok"] is False and "Download the Voz model" in replies[10]["error"], replies
+    assert replies[11]["sample_rate"] == 0 and not replies[11]["downloaded"], replies
+    assert not os.listdir(cache), "Preload unexpectedly wrote to the model cache"
+    print("Voz preload refuses missing models without downloading or inference")

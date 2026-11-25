@@ -1,7 +1,8 @@
-#include "config.h"
-#include "daemon.h"
-#include "transcription_store.h"
-#include "whisper_engine.h"
+#include "ipc/json_fields.h"
+#include "config/config.h"
+#include "app/daemon.h"
+#include "storage/transcription_store.h"
+#include "backends/whisper/whisper_engine.h"
 #include <cassert>
 #include <filesystem>
 #include <fstream>

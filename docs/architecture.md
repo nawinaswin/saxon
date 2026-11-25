@@ -1,279 +1,170 @@
 # Architecture
 
-## Overview
+Saxon runs recognition, capture, text delivery, model lifetime and history in one
+C++ daemon. The Swift app is its GUI client. Domain modules are linked into the
+same daemon; moving code into a module does not create another service.
 
-Saxon is a local-first macOS dictation system consisting of three main components:
+## Source domains
 
-1. **saxdictationd** - A C++ daemon that manages Whisper inference, audio capture, and transcription history.
-2. **Saxon (SwiftUI menu-bar app)** - A lightweight macOS menu-bar application that communicates with the daemon.
-3. **launchd** - A macOS launch agent that manages the daemon lifecycle.
+| Location | Responsibility |
+| --- | --- |
+| `daemon/src/app/` | Composition, daemon lifecycle, status and command routing |
+| `daemon/src/app/commands/` | IPC adapters for recording, models, audio, output, cloud settings and history |
+| `daemon/src/session/` | Dictation lifecycle, pending recording, finalization and delivery coordination |
+| `daemon/src/backends/` | Common recognition contracts and append-only hypothesis reconciliation |
+| `daemon/src/backends/whisper/` | whisper.cpp context and overlapping-window recognition |
+| `daemon/src/backends/voz/` | Voz recognition and supervision of its Swift helper |
+| `daemon/src/backends/cloud/` | Configured HTTP recognition backend |
+| `daemon/src/audio/` | Capture interface, Core Audio and FFmpeg implementations, device selection, PCM conversion and WAV encoding |
+| `daemon/src/output/` | Native permission checks, Unicode typing, character pacing and paste shortcut injection |
+| `daemon/src/models/` | Offline model catalog, selection, loading/offloading and disk accounting |
+| `daemon/src/providers/` | Provider endpoints, multipart request formatting, response parsing and HTTP transport |
+| `daemon/src/storage/` | SQLite history, retained audio and retention |
+| `daemon/src/config/` | Configuration loading and persistence |
+| `daemon/src/ipc/` | Socket server and JSON protocol helpers |
+| `macos/Saxon/Saxon/` | Swift GUI, grouped into App, IPC, MenuBar, Overlay, Settings, History and Shared |
+| `scripts/setup/` | Development/install lifecycle and optional Karabiner rule asset setup |
 
-## Build and runtime layout
+The source include root is `daemon/src`. Includes name the domain explicitly,
+for example `audio/audio_capture.h`. Backend code depends on recognition types,
+audio and provider utilities; it does not depend on output or the app. Output
+code does not know which recognizer produced text. Command adapters translate
+between the stable IPC protocol and the domain objects.
 
-`make all` builds the C++ daemon/CLI, SwiftUI app and both SwiftPM Voz executables
-before assembling a self-contained bundle. The nested `Saxon Engine.app` owns
-microphone capture, event injection, helper executables, their dylibs and SDK
-resource bundles. SwiftUI resources live in the main app. Libraries use relative
-bundle paths, so runtime does not depend on the source checkout.
+`Daemon` is the composition root. Its command adapters remain methods on the
+same owner so they share existing operation/configuration locks. They are not
+independent services, and the refactor does not add interprocess IPC between
+these domains.
 
-Development and release have separate bundle IDs, launch-agent labels, sockets,
-preferences and data directories. `make run` uses the dev artifact directly and
-a temporary GUI-session LaunchAgent. Persistent data never lives in the app or
-build tree. See [Installation](installation.md) for authoritative locations,
-versioned migrations, tests and lifecycle commands.
+## Recognition and delivery
 
-## Component Diagram
+`TranscriptionBackend` accepts mono PCM and `TranscriptionOptions`, returning
+`TranscriptionResult`. Whisper, Voz and HTTP implement this batch contract.
+`StreamingBackend` is a separate capability implemented by Whisper and Voz.
+HTTP endpoints currently support whole recordings, including local servers
+using the configured OpenAI-compatible endpoint.
 
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│                         macOS System                                │
-│                                                                     │
-│  ┌─────────────┐    ┌─────────────┐    ┌─────────────────────────┐  │
-│  │  Dictation   │    │ Karabiner-  │    │      SwiftUI Menu       │  │
-│  │  Key/Button  │───▶│ Elements    │───▶│       Bar App           │  │
-│  └─────────────┘    │ (external)  │    │                         │  │
-│                     └─────────────┘    │  ┌───────────────────┐  │  │
-│                                          │  │   DaemonClient    │  │  │
-│  ┌──────────────────────────────────────┐│  │  (Unix Socket IPC)│  │  │
-│  │        saxdictationd (daemon)        ││  └───────────────────┘  │  │
-│  │                                      ││                         │  │
-│  │  ┌──────────┐  ┌────────────────┐   ││  ┌───────────────────┐  │  │
-│  │  │ FFmpeg   │  │ WhisperEngine  │   ││  │   AppState        │  │  │
-│  │  │ (audio)  │─▶│  (whisper.cpp) │   ││  │  (UI state)       │  │  │
-│  │  └──────────┘  └────────────────┘   ││  └───────────────────┘  │  │
-│  │                                      ││                         │  │
-##  ┌──────────┐  ┌────────────────┐   ││  ┌───────────────────┐  │  │
-│  │   IPC    │  │ ModelManager   │   ││  │   HistoryView     │  │  │
-│  │  Server   │  │ (warm/offload) │   ││  │  (history UI)     │  │  │
-│  └──────────┘  └────────────────┘   ││  └───────────────────┘  │  │
-│  │                                      ││                         │  │
-│  │  ┌──────────┐  ┌────────────────┐   ││  ┌───────────────────┐  │  │
-│  │  │ Cloud    │  │  HttpClient    │   ││  │ CloudTranscription│  │  │
-│  │  │Transcriber│▶│ (CFNetwork,    │──┼──┼──▶  View (provider, │  │  │
-│  │  │(optional) │  │  HTTPS out)    │   ││  │     key, endpoint) │  │  │
-│  │  └──────────┘  └────────────────┘   ││  └───────────────────┘  │  │
-│  │                                      ││                         │  │
-│  │  ┌────────────────────────────────┐  ││                         │  │
-│  │  │ TranscriptionStore (SQLite)    │  ││                         │  │
-│  │  │  - history                     │  ││                         │  │
-│  │  │  - search                      │  ││                         │  │
-│  │  └────────────────────────────────┘  ││                         │  │
-│  └──────────────────────────────────────┘│                         │  │
-│                                          │                         │  │
-│  ┌──────────────────────────────────────┐│                         │  │
-│  │        launchd (LaunchAgent)         ││                         │  │
-│  │  ~/Library/LaunchAgents/             ││                         │  │
-│  │  com.saxon.dictation.plist           ││                         │  │
-│  └──────────────────────────────────────┘│                         │  │
-└──────────────────────────────────────────┴─────────────────────────┘  │
-└─────────────────────────────────────────────────────────────────────┘
-```
+A streaming backend publishes append-only text through a `TextSink`. It owns its
+recognition worker and model-specific audio batching. It never posts keystrokes,
+checks Accessibility permission, writes history, or owns a typing queue.
+`recognition_delta` is shared by Whisper and Voz, so neither backend imports the
+other to reconcile revised hypotheses.
 
-CloudTranscriber is off unless it is configured. When it is not, the recording
-goes to WhisperEngine exactly as it always did; when it is, the same samples are
-sent to the provider over HTTPS instead and no local model is needed. The arrow
-leaving the box is the only path by which audio leaves the machine, and it exists
-only when that component is on.
+`DictationSession` owns one `RecordingSession` and one `TypingQueue`. The former
+keeps captured audio alive until transcription succeeds; the latter types
+composed Unicode characters with the existing pacing. Accepted recognition and
+successfully delivered text are distinct: history and partial-delivery errors
+report the delivered prefix. A delivery failure requests recognition to stop
+without waiting for a further hypothesis.
 
-## Data Flow: Dictation Lifecycle
-
-```
-User presses Dictation key
-         │
-         ▼
-Karabiner-Elements remaps to shell command
-         │
-         ▼
-saxdictationctl start
-         │
-         ▼
-Core Audio device IOProc captures microphone audio → mono PCM
-         │
-         ▼
-User speaks
-         │
-         ▼
-saxdictationctl stop
-         │
-         ▼
-Audio finalized → which engine?
-          │
-          ├── cloud configured → CloudTranscriber uploads the WAV over HTTPS
-          │                        and reads "text" from the provider's reply
-          │
-          └── otherwise       → WhisperEngine.transcribe() runs locally
-                                   │
-                                   ▼
-                              Whisper.cpp produces text
-          │
-          ▼
-TranscriptionStore saves result
-         │
-         ▼
-Text returned via IPC
-         │
-         ▼
-TextInjector inserts into focused app
+```mermaid
+flowchart LR
+    K[Karabiner F5] --> C[CLI]
+    G[Swift GUI] --> I[Daemon IPC]
+    C --> I
+    I --> S[DictationSession]
+    A[AudioCapture] --> S
+    S --> B[Whisper / Voz / HTTP]
+    B -->|Recognition updates| S
+    S --> Q[TypingQueue]
+    Q --> T[Native text injection]
+    I --> H[History and retained audio]
 ```
 
-## Key Design Decisions
+## Shortcut lifecycle
 
-### Why a Separate Daemon?
+The existing F5 path remains `scripts/dev-ctl start` on key down and `stop` on
+key up. CLI and GUI use the same daemon commands.
 
-- **Persistence**: The daemon survives menu-bar app restarts, macOS sleep/wake, and application crashes.
-- **Model Warmth**: Whisper models are large (hundreds of MB). Keeping them loaded in a daemon avoids reload on every dictation session.
-- **Audio Pipeline**: FFmpeg capture benefits from a long-running process to avoid startup latency.
-- **LaunchD Integration**: macOS LaunchAgents manage daemon lifecycle, including automatic restart after crashes.
+In Type mode:
 
-> **Note on LaunchD and Audio:** LaunchAgents run as background processes and may not have GUI session access required by `avfoundation`. For background operation with audio capture, see [macOS Audio Notes](macos-audio-notes.md#for-permanent-background-operation-launchd).
+1. Check delivery permission and prepare the selected local backend.
+2. Start capture and the session's delivery queue, then start recognition.
+3. Recognized deltas enter the queue immediately. The queue emits characters at
+   the existing pace without blocking inference or status polling.
+4. On release, request the recognition worker to stop, close the microphone and
+   save the complete recording, then join the worker. The decoder remains alive.
+5. Decode the remaining audio/final tail using that saved recording.
+6. Quiesce backend callbacks, drain queued characters, then release the session.
+7. Save the delivered text in history. Success consumes pending audio; failure
+   keeps it available for recovery and reports partial delivery.
 
-### Why Unix Domain Socket?
+Whisper retains its one-second default cadence, ten-second overlapping windows,
+backlog handling and final silence padding. It still emits provisional words as
+soon as available; it does not rewrite words already typed when a later window
+revises them. Voz keeps its helper's live-update protocol. Type mode uses the
+selected local backend even if a cloud endpoint is configured.
 
-- No network exposure.
-- Filesystem permissions control access.
-- Simple request/response protocol using JSON Lines.
-- Low overhead compared to TCP.
+In clipboard mode, capture stops before batch recognition. A configured cloud
+backend takes precedence; otherwise the selected local backend runs. The client
+copies the returned text and asks the daemon to post the paste shortcut, as
+before. Clipboard access stays with the GUI/CLI client that initiated delivery.
 
-### Why Not Combine Daemon and GUI?
+Lifecycle operations are serialized by the daemon. Session status locks protect
+only small snapshots/pointers, not decode, thread joins or pacing waits. Session
+teardown runs before backend and audio destruction. Backend cancellation must
+quiesce every callback before returning, preventing old updates from reaching a
+new session.
 
-- Separation of concerns.
-- The daemon can be tested independently with `saxdictationctl`.
-- The GUI is a thin client that can be replaced or run on different machines (with appropriate socket forwarding).
+## Process and platform boundaries
 
-### Why Core Audio Directly for Audio?
+- The daemon owns Core Audio capture, whisper.cpp, HTTP transport, text injection,
+  model lifetime and SQLite in-process.
+- The SwiftUI app owns every GUI component, including the cursor overlay, menu
+  icon animation, menu content and settings/history windows. Its existing polling
+  and animation behavior is preserved.
+- Voz keeps the existing `vozd` Swift helper and JSON Lines pipes for its SDK/actor
+  runtime. Helper retirement and restart remain backend responsibilities.
+- FFmpeg remains an optional capture child process. Core Audio is the default;
+  a future capture implementation belongs behind `CaptureBackend`.
+- The CLI remains a short-lived socket client. Karabiner and launchd remain
+  external system integrations.
 
-- **FFmpeg's avfoundation demuxer under-delivers audio.** On current macOS it reports
-  duration in real time but writes only ~83% of the samples it accounts for, so a
-  recording plays back ~20% too fast with pitch shifted up and ~17% of speech
-  missing, and Whisper then transcribes garbage. See
-  [macOS Audio Notes](macos-audio-notes.md) for the measurements.
-- Driving the device IOProc gives an exact frame count per callback (99.9-101.2% of
-  wall clock measured), so a recording always lasts as long as it was spoken.
-- `AudioConverter` handles format conversion (native float, any rate/channel count →
-  mono 16 kHz 16-bit PCM for Whisper) at maximum quality, with no external process.
-- FFmpeg is still supported as a fallback (`audio.backend: "ffmpeg"`), so a system
-  where the audio unit cannot be opened still records.
+## Setup and compatibility
 
-> **macOS Audio Notes:** two API traps are documented in
-> [macOS Audio Notes](macos-audio-notes.md) — a HAL output unit's input callback
-> delivers nothing on macOS 26+, and `AudioConverterFillComplexBuffer` truncates its
-> output unless end-of-input is signalled with `noErr` and a zero packet count.
+The public commands in `Makefile`, `scripts/lifecycle.py`, `scripts/dev-ctl` and
+the install/uninstall shell wrappers remain stable. `scripts/lifecycle.py`
+delegates to `scripts/setup/lifecycle.py`; shared build/runtime paths remain in
+`workflow_common.py`. The release profile installs per user under `~/Applications`;
+the dev profile remains project-local. Bundle IDs, executable locations, config
+schema, sockets and IPC fields are unchanged.
 
-### Why Is Cloud Transcription Optional?
+The optional shortcut tool prints a rule by default:
 
-- **The default stays local.** Dictation works, and nothing leaves the machine,
-  with no key and no account.
-- **One engine, two paths.** `CloudTranscriber` reuses the same `TranscriptionResult`
-  as `WhisperEngine`, so capture, history, retention, and clipboard delivery are
-  unchanged whichever one runs. Only the audio's last step differs.
-- **The upload is the daemon's own work.** It goes over CFNetwork from C++, so there
-  is no shell script, no `curl`, and nothing to install. The same keys the project
-  already needs — a provider, a base URL, an API key — live in `config.json` and
-  are read from and written to by the daemon.
-- **Any OpenAI-compatible endpoint works.** A provider supplies a default base URL
-  and nothing else, because they all speak the same multipart
-  `/audio/transcriptions` route. A gateway, a proxy, or a transcription server you
-  run is just a different base URL, so it needs no new code path.
-- **TLS is verified.** Certificate chain validation stays on, so a recording is
-  never handed to whatever answers for the provider's name.
-
-## State Machines
-
-### Model State
-
-```
-UNLOADED ──▶ LOADING ──▶ LOADED ──▶ INFERENCE ──▶ LOADED
-                                                      │
-    WARM ─────────────────────────────────────────────┘
-    │
-    └── IDLE ──▶ UNLOADED (if offload allowed + timeout)
+```sh
+python3 scripts/setup/karabiner.py --profile dev
 ```
 
-- **UNLOADED**: No model in memory.
-- **LOADING**: Model is being loaded from disk.
-- **LOADED**: Model is resident and ready for inference.
-- **INFERENCE**: Model is actively processing audio.
-- **IDLE**: Model is loaded but not currently transcribing (only in WARM mode).
-- **WARM**: Daemon intentionally keeps the model loaded even during idle periods.
-- **OFFLOAD_ALLOWED**: Daemon may unload the model after an inactivity timeout.
+Adding `--install` writes only `saxon-dev.json` under Karabiner's
+`assets/complex_modifications` directory. Enable that rule in Karabiner when
+needed; the tool does not edit `karabiner.json` or replace an active F5 rule.
+The General settings card can install the asset and enable it in the currently
+selected profile. It refuses to replace another enabled F5 rule, keeps a backup
+of the existing config, and checks Karabiner's live profile and the exact CLI
+commands for both key-down and key-up before showing a green check. Karabiner
+reloads `karabiner.json` when it changes, according to its
+[file-location guide](https://karabiner-elements.pqrs.org/docs/json/location/).
+The rule uses shell-quoted absolute CLI paths and a key-release action, following Karabiner's
+[shell command](https://karabiner-elements.pqrs.org/docs/json/complex-modifications-manipulator-definition/to/shell-command/)
+and [key-up action](https://karabiner-elements.pqrs.org/docs/json/complex-modifications-manipulator-definition/to-after-key-up/)
+formats.
 
-### Daemon State
+The nested `Saxon Engine.app` still owns capture/injection identity and packaged
+helper dependencies. This source refactor does not reset macOS permissions.
+Development engine rebuilds still have the existing ad-hoc signing limitations.
+See [installation](installation.md) for paths, packaging and lifecycle behavior,
+[IPC](ipc.md) for the client contract, and [audio notes](macos-audio-notes.md) for
+capture implementation details.
 
-```
-STOPPED ──▶ STARTING ──▶ READY ──▶ RECORDING ──▶ TRANSCRIBING ──▶ READY
-     ▲                                                       │
-     │                                                       │
-     └─────────────────── ERROR ─────────────────────────────┘
-```
+## Validation
 
-## IPC Protocol
+The daemon suite covers capture, pending-audio recovery, shortcut streaming and
+finalization, status responsiveness during slow inference, model lifetime,
+provider request formatting, history, permission verdicts and character pacing.
+`test_dictation_session` adds coverage for partial startup, switching backends,
+callback cancellation, delivery failure and final decoder exceptions.
 
-See [docs/ipc.md](ipc.md) for the full protocol specification.
-
-## Audio Pipeline
-
-```
-macOS Core Audio HAL
-  - Device selected by stable CoreAudio UID (or the system default)
-  - AudioDeviceCreateIOProcID + AudioDeviceStart drive the capture
-         │
-         ▼
-AudioConverter (Core Audio)
-  - Input: device native format (typically float32, 48kHz)
-  - Output: mono PCM, 16kHz, 16-bit signed
-         │
-         ▼
-AudioCapture buffer (in memory, std::vector<int16_t>)
-         │
-         ├──▶ WhisperEngine::transcribe()   (local, default)
-         │
-         └──▶ CloudTranscriber::transcribe()
-                 - wrapped as RIFF/WAVE in memory
-                 - multipart/form-data POST to the provider's
-                   /audio/transcriptions over HTTPS (CFNetwork)
-                 - response's "text" becomes the transcription
-```
-
-There is no subprocess and no temporary file. The samples the device reports are
-buffered directly in memory and handed to Whisper on stop.
-
-**Backends.** `audio.backend` selects the capture path:
-
-- `"coreaudio"` (default) — the HAL IOProc path above.
-- `"ffmpeg"` — fallback, spawns
-  `ffmpeg -f avfoundation -i ":<name>" -ar 16000 -ac 1 -f s16le -` and reads raw PCM
-  from its stdout. Subject to the under-delivery defect described above.
-
-**Rate guard.** The delivered sample count is compared against the wall clock at the
-end of every recording, and the deviation is reported. With the guard enabled
-(`daemon.debug`, `--debug`, or `SAXON_DEBUG=1`), a recording whose delivered rate
-disagrees with the rate it was labelled with is resampled back to real-time
-duration before transcription, so a misbehaving device cannot silently produce
-sped-up audio. Measured effect on the FFmpeg backend: -21.3% → +1.9% drift.
-
-`SAXON_AUDIO_DEBUG=1` additionally prints the microphone's negotiated format, which
-is the quickest way to check what a device is actually delivering.
-
-## Security
-
-- Unix socket permissions restrict access to the local user.
-- No network listeners.
-- No remote procedure calls.
-- No telemetry.
-- No cloud dependencies unless cloud transcription is turned on, which is not the
-  default.
-
-**Cloud transcription**, when it is turned on, is the one thing that reaches a
-network:
-
-- Only the recording that is being transcribed is uploaded, and only at the
-  moment it is transcribed. Nothing is sent while you are recording, and a
-  recording you discard never leaves the Mac.
-- The upload is HTTPS with certificate chain validation on, so a recording is not
-  handed to whatever answers for the provider's name.
-- The API key is stored as plain text in `config.json`, like every other setting,
-  and is never sent back to a client — the settings UI is told only whether a key
-  exists. Keep that file to yourself.
-- Turning the feature off, or using **Remove** on the key, stops the daemon from
-  holding a key at all. Removing the key also turns cloud transcription off, since
-  leaving it on with no key would fail every recording.
+`scripts/test-app.sh` compiles the moved Swift state/client files and tests them
+against daemon-generated IPC fixtures. Setup tests use temporary homes and never
+change the active Karabiner profile. The optional real-Whisper speech test uses
+mock text injection, so fixture transcripts cannot type into a user's document.

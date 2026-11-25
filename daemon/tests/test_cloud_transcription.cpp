@@ -4,9 +4,9 @@
 // touching the network, so a broken request is caught by the test suite instead
 // of by a user's first dictation.
 
-#include "cloud_transcriber.h"
-#include "config.h"
-#include "http_client.h"
+#include "backends/cloud/cloud_transcriber.h"
+#include "config/config.h"
+#include "providers/http_client.h"
 
 #include <cassert>
 #include <filesystem>

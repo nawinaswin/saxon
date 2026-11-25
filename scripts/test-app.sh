@@ -18,9 +18,9 @@ cleanup() {
 trap cleanup EXIT
 "$DAEMON_BUILD/test_model_storage" --export-ipc-fixtures "$TEST_DIR/responses.jsonl"
 xcrun swiftc -swift-version 5 -module-cache-path "$BUILD_BASE/swift-test-cache" \
-    "$REPO_DIR/macos/Saxon/Saxon/Models.swift" \
-    "$REPO_DIR/macos/Saxon/Saxon/DaemonClient.swift" \
-    "$REPO_DIR/macos/Saxon/Saxon/AppState.swift" \
+    "$REPO_DIR/macos/Saxon/Saxon/IPC/Models.swift" \
+    "$REPO_DIR/macos/Saxon/Saxon/IPC/DaemonClient.swift" \
+    "$REPO_DIR/macos/Saxon/Saxon/App/AppState.swift" \
     "$REPO_DIR/macos/Saxon/Tests/AppStateTests.swift" -o "$TEST_DIR/test-app"
 python3 "$REPO_DIR/scripts/tests/app_fixture_server.py" "$TEST_DIR/daemon.sock" "$TEST_DIR/responses.jsonl" &
 SERVER_PID=$!

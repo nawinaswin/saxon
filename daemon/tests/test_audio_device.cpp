@@ -1,5 +1,5 @@
-#include "audio_capture.h"
-#include "audio_device.h"
+#include "audio/audio_capture.h"
+#include "audio/audio_device.h"
 
 #include <cassert>
 #include <chrono>

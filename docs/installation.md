@@ -1,8 +1,7 @@
-> Current development workflow: installation is paused. Use `make all`, `make run`,
-> and `make debug` from the checkout. The app is under `build/dev`; persistent
-> state, preferences, logs, models, and runtime socket are under `.local/dev`.
-> `make clean` preserves `.local`. The installation procedures below document
-> the deferred distribution workflow, not the current default.
+> Development uses `make all`, `make run`, and `make debug` from the checkout.
+> The dev app is under `build/dev`; its state, preferences, logs, models, and
+> runtime socket are under `.local/dev`. `make clean` preserves `.local`.
+> A normal per-user app install uses the separate `release` profile below.
 
 # macOS development and installation
 
@@ -32,19 +31,19 @@ The scripts honor `DEVELOPER_DIR`, otherwise detect Xcode or Xcode-beta, and nev
 | `make debug` | Same environment, GUI under LLDB; enter `run` in LLDB |
 | `make debug COMPONENT=daemon` | Attach LLDB to the dev daemon running under launchd |
 | `make debug COMPONENT=voz` | Run packaged `vozd` under LLDB; its input is framed JSON Lines/PCM |
-| `make install` / `make reinstall` | Build, stage and verify, stop the selected idle profile, replace its bundle, register it, and start its LaunchAgent |
-| `make uninstall` | Remove selected application code, CLI link and LaunchAgent; keep persistent data and permissions |
+| `make PROFILE=release install` / `reinstall` | Build, stage and verify the release app, install it in `~/Applications`, register it, and start its LaunchAgent |
+| `make uninstall PROFILE=release` | Ask separately about removing app code, deleting user data, and deleting managed downloaded models; defaults keep data and models |
 | `make clean` | Remove the selected profile's build tree and shared SwiftPM compilation products; retain dependency downloads, installed apps and user data |
 | `make reset-dev` | Confirmed deletion of **dev** data and installation, then build cleanup; never production or TCC |
 | `make reset-permissions SERVICE=Accessibility` | Confirmed, development-only reset of this profile's selected TCC service |
-| `make purge` | Confirmed uninstall plus deletion of the selected profile's owned persistent data |
+| `make purge PROFILE=release` | Confirmed removal of the app and all profile-owned persistent data, including history, recordings, preferences and managed models |
 | `make diagnose` | Paths, signing requirements and live typing permission without prompting or printing config contents |
 
 Run the build and lifecycle commands serially with respect to another invocation. `-j3` parallelizes independent components inside one build. Component compilers remain incremental; unchanged bundle contents are not re-signed. Library bytes, static resources and entitlements participate in packaging invalidation. A failing component or test returns a nonzero exit status. Finish/discard pending audio and quit `make run`/LLDB before rebuilding its running bundle; packaging refuses to replace an active bundle. Installed builds can remain running while a new build is prepared.
 
-`make run` uses the same dev identity and data as an installed dev app, replaces its active dev agent for that session, and stops it when the GUI exits. It leaves any installed dev login plist on disk; run `make reinstall` to resume that installed service immediately. The release agent and its data are separate. Avoid opening the installed dev GUI concurrently with `make run`.
+`make run` uses the dev bundle and data in the checkout with a temporary LaunchAgent, then stops that agent when the GUI exits. The release install and its data are separate. Avoid opening the release app while using the dev profile if you want to keep their settings and models distinct.
 
-The old shell entry points remain wrappers. `scripts/install.sh` requires an already packaged artifact; `make install` builds it first. `make daemon`, `make app`, and `make voz` build individual components; use `make all` before running/installing the integrated app.
+The shell entry points remain wrappers. `scripts/install.sh` requires an already packaged artifact; `make PROFILE=release install` builds it first. `make daemon`, `make app`, and `make voz` build individual components; use `make all` before running the integrated app.
 
 ## Install for normal use
 
@@ -57,7 +56,7 @@ open "$HOME/Applications/Saxon.app"
 
 Installation is per user and needs no sudo. It does not download models, record audio, prompt for Accessibility, or reset TCC. The service can load an existing selected model if warm mode is already enabled. Existing retention settings still govern normal daemon operation.
 
-For development, use `make run`; frequent GUI changes do not require reinstalling. The stable dev bundle identifier and engine bundle keep GUI-only changes from changing the engine's ad-hoc signature. Changing engine bytes with ad-hoc signing still changes its permission identity.
+For development, use `make run`; frequent GUI changes do not require reinstalling. The stable dev bundle identifier and engine bundle keep GUI-only changes from changing the engine's ad-hoc signature. Changing engine bytes with ad-hoc signing still changes its permission identity. The dev profile is project-local and intentionally cannot be installed into `~/Applications`; `make PROFILE=dev install` directs you to `make run`.
 
 ## Locations and ownership
 
@@ -113,16 +112,16 @@ Moving from the old loose `saxdictationd` installation to the engine bundle, cha
 
 | Permission | Needed by / behavior |
 | --- | --- |
-| Microphone | Engine queries `AVCaptureDevice` silently. Capture prompts only when authorization is undetermined; denied/restricted states produce explicit errors. After responding to a first-time prompt, start recording again. |
-| Accessibility / Device Control and Data Access | Engine for typing or automatic ⌘V paste; live event-posting check runs in the daemon, silently, before use; Grant Access is explicit |
+| Microphone | Engine queries `AVCaptureDevice` silently. General settings can request the first-time prompt or open Microphone settings after denial. After responding to the prompt, start recording again. |
+| Accessibility / Device Control and Data Access | Engine for Paste When Done or Type as You Go; live event-posting check runs in the daemon, silently, before use; grant it in System Settings |
 | Screen Recording | Not used; pointer animation and offscreen GUI tests do not capture the screen |
 | Automation | Not required for dictation paste; both GUI and CLI ask the engine to post the paste shortcut |
 | Files and Folders / Full Disk Access | No blanket grant required for the default owned Library paths; custom protected paths can be denied by macOS |
 | Contacts, email, browsing history | No corresponding APIs or requested permissions; macOS's broad Accessibility description is not a list of Saxon features |
 
-Voz processes audio received from the daemon; granting `vozd` Accessibility does not authorize daemon typing or paste shortcuts. The preserved caret/text-field tracking code is dormant in pointer mode and does not request access at launch. Without the grant, Copy When Done still updates the clipboard; auto-paste and streamed typing need the grant. Saxon exposes Check Again and does not repeatedly prompt.
+Voz processes audio received from the daemon; granting `vozd` Accessibility does not authorize daemon typing or paste shortcuts. The preserved caret/text-field tracking code is dormant in pointer mode and does not request access at launch. Without the grant, Copy to Clipboard still works; Paste When Done and Type as You Go need the grant. General settings opens the relevant privacy pane, then Saxon refreshes the permission status when you return.
 
-Inspect **Settings → General → Permission Details → Show Engine**, and grant the exact engine app shown there. Remove a stale old entry with **−** and add that engine with **+** if a checked old entry does not authorize the live process. Existing unrelated permission entries are never changed. `make diagnose` uses signatures and public typing/microphone permission checks; protected TCC databases are neither opened nor edited. `lsregister` handles LaunchServices registration only, not permissions.
+If the engine is missing or still denied, expand **Saxon Engine is listed but still denied?** in General settings and use **Show Saxon Engine in Finder**. Remove a stale old entry with **−** and add the current engine with **+**. Existing unrelated permission entries are never changed. `make diagnose` uses signatures and public typing/microphone permission checks; protected TCC databases are neither opened nor edited. `lsregister` handles LaunchServices registration only, not permissions.
 
 For an intentional dev onboarding test, `make reset-permissions` asks you to type `RESET dev permissions`. Supported `SERVICE` values are `Accessibility`, `Microphone`, `ScreenCapture`, and `AppleEvents`. It calls bundle-scoped `tccutil reset` for the two dev bundle IDs, propagates errors, and never uses `All` or sudo. This resets decisions; it does not grant access or guarantee removal of every legacy display entry. See Apple's [supported privacy reset procedure](https://developer.apple.com/documentation/xcode/resetting-access-to-protected-resources-in-macos). To test production first-run permissions, use a separate macOS user account instead of resetting your daily account.
 
@@ -134,7 +133,7 @@ Configuration migration v0→v1 keeps a byte-exact `config.pre-v1.json` backup, 
 
 Install stages and verifies the app before stopping anything. Recording, pending audio, inference/model loading and Voz downloads block installation or removal. An unresponsive daemon must be diagnosed before normal lifecycle commands will stop it. The installer replaces only its known executable paths, unregisters on removal, cleans known old launch-agent labels and loose binaries, and leaves unknown legacy files alone. An install failure restores the previous app/config/plist when present; a `.previous.app` left by an interrupted transaction is deliberately retained for inspection. Cleanup errors return failure even if the new bundle has already been installed.
 
-Normal uninstallation preserves preferences, config, history, recordings, models, caches, logs and TCC decisions. `make clean` affects build output only. `make reset-dev` is an explicitly confirmed dev data purge plus clean. `make purge PROFILE=release` requires typing `DELETE Saxon`; the dev counterpart requires `DELETE Saxon Dev`. Noninteractive use must supply that exact phrase through `CONFIRM`. These destructive targets were tested only in temporary fixture homes. A private runtime directory/lock may remain until reboot so concurrent lifecycle commands cannot acquire different locks. No operation deletes external/custom data paths.
+`make uninstall PROFILE=release` presents three separate choices: remove the application and helpers, delete user data, and delete downloaded models. By default it removes only the app and keeps the data and models. User data includes configuration, transcription history, saved recordings, preferences, caches and logs. Models are kept separately under `~/Library/Application Support/Saxon/models/`, so the data choice and model choice can be made independently. The app choice also removes the LaunchAgent and CLI link. The same options can be passed directly: `make uninstall PROFILE=release ARGS="--remove-app --delete-user-data --delete-models"`. For a one-step complete removal, `make purge PROFILE=release` requires typing `DELETE Saxon`; dev reset requires `DELETE Saxon Dev`. Noninteractive purge must supply that exact phrase through `CONFIRM`. Dev project data can also be selectively removed with `PROFILE=dev ./scripts/uninstall.sh`, which removes the `build/dev` app by default and prompts before deleting dev data/models. `make clean` affects build output only. A private runtime directory/lock may remain until reboot so concurrent lifecycle commands cannot acquire different locks. External/custom model and database paths and macOS TCC decisions are preserved.
 
 Diagnostics avoid API keys, config dumps, transcription text and audio. Daemon capture diagnostics include timing/device/health metadata. Logs rotate at workflow-managed startup above 10 MiB, retaining three previous files; rotation is not continuous during a long-running process. The configured cloud key remains in the private config file (mode 0600); migrating secrets to Keychain is outside this change.
 

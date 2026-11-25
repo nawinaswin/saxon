@@ -1,4 +1,4 @@
-#include "audio_capture_diagnostics.h"
+#include "audio/audio_capture_diagnostics.h"
 
 #include <cassert>
 #include <chrono>
