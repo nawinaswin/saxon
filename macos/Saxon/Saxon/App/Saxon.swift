@@ -17,7 +17,7 @@ private struct OpenSettingsButton: View {
 }
 
 // Project development preferences stay beside the local daemon configuration.
-final class ProjectPreferences: UserDefaults, @unchecked Sendable {
+final class ProjectPreferences: UserDefaults {
     private let file: URL
     private var values: [String: Any]
     init(file: String) {
@@ -57,8 +57,18 @@ struct Saxon: App {
         let environment = ProcessInfo.processInfo.environment
         let preferences: UserDefaults = environment["SAXON_PREFERENCES_FILE"].map { ProjectPreferences(file: $0) } ?? environment["SAXON_PREFERENCES_SUITE"].flatMap(UserDefaults.init(suiteName:)) ?? .standard
         let smokeOutput = environment["SAXON_GUI_SMOKE_OUTPUT"]
-        let state = AppState(startPolling: smokeOutput == nil, preferences: preferences)
+        let state = AppState(startPolling: smokeOutput == nil,
+                             startMicrophoneKeyShortcut: smokeOutput == nil,
+                             preferences: preferences)
         _appState = StateObject(wrappedValue: state)
+        if smokeOutput == nil && !preferences.bool(forKey: SetupWizardView.completedPreferenceKey) {
+            Task { @MainActor in
+                // Wait for SwiftUI and the status-bar scene to finish launching
+                // before presenting the first-run window.
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                SetupWizardWindowController.shared.present(appState: state)
+            }
+        }
         if let output = smokeOutput {
             Task { @MainActor in
                 await state.connect()

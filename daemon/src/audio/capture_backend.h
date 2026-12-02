@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <string>
@@ -27,7 +28,7 @@ struct AudioCaptureConfig {
 
 // Receives mono 16-bit samples at the configured sample rate. Called from the
 // backend's capture thread, so implementations must not block for long.
-using CaptureSampleSink = std::function<void(const int16_t*, size_t)>;
+using CaptureSampleSink = std::function<void(const int16_t*, size_t, uint64_t)>;
 
 class CaptureBackend {
 public:
@@ -39,6 +40,9 @@ public:
     // remains warm and idle. Backends that cannot separate device ownership
     // from processing may ignore this hint.
     virtual void setSampleProcessingEnabled(bool enabled) { (void)enabled; }
+    // Time of the most recent hardware callback, even if sample conversion is
+    // disabled while the stream remains warm. Other backends may not expose it.
+    virtual std::chrono::steady_clock::time_point lastInputCallbackAt() const { return {}; }
     virtual void stop() = 0;
     virtual bool isRunning() const = 0;
     virtual std::string lastError() const = 0;

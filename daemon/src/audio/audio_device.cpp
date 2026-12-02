@@ -53,6 +53,18 @@ std::string deviceUID(AudioObjectID device) {
     return result;
 }
 
+bool isBuiltInInputDevice(AudioObjectID device) {
+    UInt32 transport = 0;
+    AudioObjectPropertyAddress address = {
+        kAudioDevicePropertyTransportType,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 size = sizeof(transport);
+    return AudioObjectGetPropertyData(device, &address, 0, nullptr, &size, &transport) == noErr &&
+        transport == kAudioDeviceTransportTypeBuiltIn;
+}
+
 // True when the device can record. A speaker reports a zero-length stream
 // configuration rather than an error, so the buffer list is inspected rather
 // than trusted to be absent.
@@ -116,7 +128,7 @@ std::vector<AudioInputDevice> listAudioInputDevices() {
         if (!hasInputStreams(device)) continue;
         std::string name = deviceName(device);
         if (name.empty()) continue;
-        result.push_back({deviceUID(device), name, device == default_device});
+        result.push_back({deviceUID(device), name, device == default_device, isBuiltInInputDevice(device)});
     }
     return result;
 }

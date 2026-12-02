@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 from types import SimpleNamespace
-from workflow_common import BUILD, REPO, Layout, atomic_write, remove_owned, run, secure_directory, write_json, write_plist, xcode_env
+from workflow_common import BUILD, REPO, Layout, atomic_write, remove_owned, run, secure_directory, write_json, write_plist, developer_env
 
 LSREGISTER = Path("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
 
@@ -97,18 +97,35 @@ def terminate_paths(paths):
 
 def check_idle(layout):
     sockets = [layout.socket]
+    if layout.project_local:
+        # Older make-run sessions used the home Application Support config
+        # before dev became fully project-local. Consult its socket so the
+        # safety check can inspect, rather than misclassify, a live daemon.
+        legacy_config = layout.home / "Library/Application Support" / layout.name / "config.json"
+        try:
+            legacy_values = json.loads(legacy_config.read_text())
+            legacy_socket = legacy_values.get("daemon", {}).get("socket_path")
+            if legacy_socket:
+                sockets.append(Path(legacy_socket))
+        except (OSError, ValueError, AttributeError):
+            pass
     if layout.profile == "release" and layout.home == Path.home().resolve(): sockets.append(Path("/tmp/saxdictationd.sock"))
+    daemon_paths = [layout.executable(layout.artifact),
+                    layout.executable(layout.home / "Applications" / (layout.name + ".app")),
+                    layout.home / "Applications/Saxon/saxdictationd"]
+    daemon_unresponsive = False
+    reached_daemon = False
     for path in sockets:
-        try: status = request(SimpleNamespace(socket=path), "status")
+        try:
+            status = request(SimpleNamespace(socket=path), "status")
+            reached_daemon = True
         except (OSError, ValueError):
-            if path == layout.socket:
-                paths = [layout.executable(layout.app)]
-                if layout.home == Path.home().resolve(): paths.append(layout.executable(layout.artifact))
-            else: paths = [layout.home / "Applications/Saxon/saxdictationd"]
-            if processes(paths): raise RuntimeError("A running daemon is unresponsive; inspect its log before stopping it to avoid losing pending audio")
+            daemon_unresponsive = daemon_unresponsive or bool(processes(daemon_paths))
             continue
         if status.get("recording") or status.get("pending_recording") or status.get("downloading_voz") or status.get("state") in ("recording", "transcribing", "loading"):
             raise RuntimeError("Finish or discard the current recording/transcription before changing the installation")
+    if daemon_unresponsive and not reached_daemon:
+        raise RuntimeError("A running daemon is unresponsive; inspect its log before stopping it to avoid losing pending audio")
 
 
 def job_loaded(label):
@@ -252,8 +269,8 @@ def code_identity(path):
 def unregister_build_copies(layout):
     # Registration is path-scoped, unlike TCC. Keep compiler/staging copies out
     # of app lookup after installing the canonical bundle; never reset grants.
-    raw = layout.build / "xcode/Build/Products" / layout.configuration / "Saxon.app"
-    for app in (layout.artifact, raw):
+    legacy_xcode = layout.build / "xcode/Build/Products" / layout.configuration / "Saxon.app"
+    for app in (layout.artifact, layout.gui_app_source, legacy_xcode):
         register(layout.engine(app), remove=True)
         register(app, remove=True)
 
@@ -444,7 +461,7 @@ def clean(layout):
     if processes(code_paths(layout, layout.artifact)): raise RuntimeError("Stop make run/debug before cleaning its executables")
     remove_owned(layout.build, BUILD)
     if (BUILD / "swiftpm").exists():
-        run(["xcrun", "swift", "package", "--package-path", REPO / "voz", "--scratch-path", BUILD / "swiftpm", "clean"], env=xcode_env())
+        run(["xcrun", "swift", "package", "--package-path", REPO / "voz", "--scratch-path", BUILD / "swiftpm", "clean"], env=developer_env())
     print("Build products cleaned; dependency downloads and all user data retained.")
 
 
@@ -510,7 +527,7 @@ def diagnose(layout):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["install", "uninstall", "purge", "clean", "reset-dev", "reset-permissions", "run", "debug", "diagnose"])
+    parser.add_argument("command", choices=["install", "uninstall", "purge", "clean", "reset-dev", "reset-permissions", "prepare-run", "run", "debug", "diagnose"])
     parser.add_argument("--profile", default=os.environ.get("PROFILE", "dev"))
     parser.add_argument("--component", choices=["app", "daemon", "voz"], default="app")
     parser.add_argument("--service", default=os.environ.get("SERVICE") or "Accessibility", choices=["Accessibility", "Microphone", "ScreenCapture", "AppleEvents"])
@@ -533,7 +550,10 @@ def main():
     secure_directory(layout.runtime)
     with open(layout.runtime / "workflow.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if args.command == "debug": run_development(layout, args.component)
+        if args.command == "prepare-run":
+            if layout.profile != "dev": raise RuntimeError("prepare-run is only available for the dev profile")
+            stop(layout)
+        elif args.command == "debug": run_development(layout, args.component)
         elif args.command == "run": run_development(layout)
         elif args.command == "uninstall":
             choices = [args.remove_app, args.delete_user_data, args.delete_models]

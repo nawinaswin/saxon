@@ -40,6 +40,7 @@ set(DAEMON_SOURCES
     src/backends/whisper/whisper_engine.cpp
     src/backends/whisper/whisper_backend.cpp
     src/output/text_injector.cpp
+    src/output/microphone_key_monitor.cpp
     src/output/typing_queue.cpp
     src/output/clipboard_paste.cpp
     src/audio/microphone_permission.cpp

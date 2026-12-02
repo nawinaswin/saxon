@@ -65,6 +65,8 @@ public:
     // not pay for it. `progress` receives 0..1.
     bool downloadModel(std::string* error,
                        std::function<void(double)> progress = nullptr);
+    // Remove only the Voz model subtree from its configured SDK cache.
+    bool deleteModel(std::string* error);
 
     // Live transcription. Audio is appended as it is captured and
     // settled words are sent to the session as they stop changing;
@@ -116,7 +118,6 @@ private:
     bool writeRaw(const int16_t* samples, size_t count);
 
     void pumpLoop();
-    void appendNewAudio();
     void appendAudio(const std::vector<int16_t>& audio);
 
     AudioCapture& capture_;

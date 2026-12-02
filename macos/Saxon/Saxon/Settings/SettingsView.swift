@@ -1,6 +1,94 @@
 import SwiftUI
 import AppKit
 
+struct KarabinerFallbackDisclosure: View {
+    @EnvironmentObject private var appState: AppState
+    @Binding var isExpanded: Bool
+
+    private var profile: String {
+        Bundle.main.object(forInfoDictionaryKey: "SaxonProfile") as? String
+            ?? ((Bundle.main.bundleIdentifier ?? "").contains(".dev") ? "dev" : "release")
+    }
+
+    private var missingLabel: String {
+        guard let status = appState.karabinerSetupStatus else { return "Checking…" }
+        if !status.assetCurrent { return "Rule not installed" }
+        if !status.activeProfilePresent { return "No active profile" }
+        if !status.f5RuleEnabled { return "F5 rule not enabled" }
+        if !status.commandMatches { return "Rule needs updating" }
+        return "Karabiner profile not active"
+    }
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $isExpanded) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Use Karabiner-Elements only if Saxon’s built-in microphone-key listener cannot be enabled, or if you want to choose a different key. Karabiner must be installed and running.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if let event = appState.lastShortcutEvent, let date = appState.lastShortcutEventAt {
+                    Label("\(event == "f5_down" ? "F5 press" : "F5 release") reached Saxon · \(date.formatted(date: .omitted, time: .shortened))",
+                          systemImage: "keyboard")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if appState.karabinerSetupStatus?.ready != true {
+                    Button(appState.isInstallingKarabinerRule ? "Setting Up F5 Fallback…" : "Set Up F5 Fallback") {
+                        Task { await appState.setupKarabinerF5Shortcut() }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(appState.isInstallingKarabinerRule)
+                    Text("Adds Saxon’s hold-F5 rule to the active Karabiner profile. Setup stops if another enabled rule already uses F5.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("For a custom key, create a Basic rule in Karabiner → Complex Modifications. Choose your key as the source, then use these paired commands:")
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                    let down = KarabinerSetupManager.command(action: "f5-down", profile: profile)
+                    let up = KarabinerSetupManager.command(action: "f5-up", profile: profile)
+                    Text("key down:  \(down)\nkey release:  \(up)")
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 6))
+                    Text("Put the first command in `to` and the second in `to_after_key_up`; the absolute CLI path shown above is important because Karabiner has a limited PATH.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let error = appState.karabinerSetupError {
+                    Text(error).font(.caption).foregroundStyle(.red)
+                }
+            }
+            .padding(.top, 6)
+        } label: {
+            HStack {
+                Label("Optional fallback: Karabiner-Elements", systemImage: "keyboard")
+                Spacer()
+                if let ready = appState.karabinerSetupStatus?.ready {
+                    Label(ready ? "Ready" : missingLabel,
+                          systemImage: ready ? "checkmark.circle.fill" : "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(ready ? Color.green : Color.secondary)
+                } else {
+                    Label("Checking…", systemImage: "ellipsis.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+}
+
 // The settings window holds everything the menu bar popover deliberately leaves
 // out: model selection, model management, cloud transcription, history, and the
 // deeper preferences.
@@ -12,7 +100,10 @@ struct SettingsView: View {
     // leave the daemon looking for a binary that is not there.
     @State private var isEditingFFmpegPath = false
     @State private var savedFFmpegPath = ""
+    @State private var showingUninstallConfirmation = false
+    @State private var uninstallStartError: String?
     @State private var selectedTab: String
+    @State private var showKarabinerFallback = false
 
     init(initialTab: String = "general") {
         _selectedTab = State(initialValue: initialTab)
@@ -57,28 +148,75 @@ struct SettingsView: View {
                 .tag("audio")
         }
         .frame(width: 520, height: 520)
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            Task {
-                appState.markReturnedFromInjectionSettings()
-                await appState.connect()
-                await appState.refreshInjectionPermissionAfterSettings()
-            }
-        }
+        .onAppear { appState.setSettingsWindowOpen(true) }
+        .onDisappear { appState.setSettingsWindowOpen(false) }
     }
 
     private var generalSettings: some View {
         Form {
-            if let connectionError = appState.connectionError {
-                Section("Saxon Engine") {
+            Section("Setup") {
+                HStack {
+                    Text("Review required permissions and test the microphone key.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Open Setup Guide…") {
+                        SetupWizardWindowController.shared.present(appState: appState)
+                    }
+                }
+            }
+
+            Section("Saxon Engine") {
+                HStack {
+                    Label("Engine Status", systemImage: "bolt.horizontal.circle")
+                    Spacer()
+                    Text(appState.isEnginePaused ? "Paused" : appState.daemonState.displayName)
+                        .foregroundStyle(appState.isEnginePaused ? Color.secondary : appState.daemonState.statusColor)
+                }
+                if appState.isEnginePaused {
+                    Label("Background service paused", systemImage: "pause.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if let launchStatus = appState.launchAgentSetupStatus {
+                    Label(launchStatus.ready ? "Background service ready" : "Background service needs setup",
+                          systemImage: launchStatus.ready ? "checkmark.circle.fill" : "exclamationmark.circle")
+                        .font(.caption)
+                        .foregroundStyle(launchStatus.ready ? Color.green : Color.orange)
+                }
+                if let connectionError = appState.connectionError {
                     Text(connectionError)
                         .font(.caption)
                         .foregroundStyle(.red)
                         .fixedSize(horizontal: false, vertical: true)
-                    Button("Start Engine") {
-                        Task { await appState.restartDaemon() }
-                    }
-                    .buttonStyle(.borderedProminent)
                 }
+                if let engineServiceError = appState.engineServiceError {
+                    Text(engineServiceError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack {
+                    if appState.isEnginePaused || appState.daemonState == .stopped || appState.daemonState == .error {
+                        Button("Start Engine") {
+                            Task { await appState.startDaemon() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    } else {
+                        Button("Restart Engine") {
+                            Task { await appState.restartDaemon() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Button("Pause Engine") {
+                            Task { await appState.pauseDaemon() }
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .disabled(appState.isRecording || appState.hasPendingRecording ||
+                          appState.transcriptionIsBusy || appState.modelIsBusy ||
+                          appState.isChangingRecording || appState.isChangingEngine ||
+                          appState.isDownloadingVoz || appState.isChangingOutputMode ||
+                          appState.isSavingCloud || appState.isTestingCloud)
             }
 
             outputSettings
@@ -120,8 +258,49 @@ struct SettingsView: View {
                 }
                 .pickerStyle(.menu)
             }
+
+            Section("Uninstall") {
+                Button("Uninstall Saxon…", role: .destructive) {
+                    showingUninstallConfirmation = true
+                }
+                Text("Remove the app and its integrations. Choose whether to keep or permanently delete your Saxon data.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let uninstallStartError {
+                    Text(uninstallStartError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
         .formStyle(.grouped)
+        .sheet(isPresented: $showingUninstallConfirmation) {
+            UninstallConfirmationView(
+                appState: appState,
+                startError: $uninstallStartError,
+                profile: UninstallCoordinator.currentProfile()
+            ) { mode in
+                guard !appState.isRecording, !appState.hasPendingRecording,
+                      !appState.transcriptionIsBusy, !appState.modelIsBusy,
+                      !appState.isChangingEngine, !appState.isChangingRecording,
+                      !appState.isDownloadingVoz, appState.downloadingWhisperModel == nil else {
+                    uninstallStartError = "Finish or discard the current recording and wait for model operations to finish before uninstalling."
+                    return false
+                }
+                do {
+                    try await Task.detached(priority: .utility) {
+                        try UninstallCoordinator.start(mode: mode, profile: UninstallCoordinator.currentProfile())
+                    }.value
+                    NSApplication.shared.terminate(nil)
+                    return true
+                } catch {
+                    uninstallStartError = error.localizedDescription
+                    return false
+                }
+            }
+        }
         .onAppear {
             Task {
                 await appState.refreshLaunchAgentSetupStatus()
@@ -142,6 +321,13 @@ struct SettingsView: View {
             Section("Menu Bar") {
                 Toggle("Animate menu bar icon", isOn: $appState.menuBarAnimationEnabled)
                 Text("When turned off, a still icon shows whether Saxon is recording or transcribing.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Section("Dock") {
+                Toggle("Show a dark Dock icon while Settings is open",
+                       isOn: $appState.showDarkDockIconWhileSettingsOpen)
+                Text("Saxon normally stays in the menu bar. This temporarily shows a dark app icon in the Dock while this window is open.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -218,39 +404,42 @@ struct SettingsView: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Label("Device Control", systemImage: "keyboard")
+                    Label("Device Control Access", systemImage: "keyboard")
                     Spacer()
-                    permissionStatus(appState.injectionStatus.map(\.available),
-                                     deniedLabel: appState.injectionStatus?.authorization == "denied" ? "Denied" : "Not granted")
+                    permissionStatus(appState.injectionStatus?.device_control?.permission_granted,
+                                     deniedLabel: "Not granted")
                 }
-                Text("Needed for Paste When Done and Type as You Go. Copy to Clipboard works without it.")
+                Text("One Device Control Access grant lets Saxon Engine suppress the built-in Dictation/Siri action and deliver text with Paste When Done or Type as You Go. Copy to Clipboard works without it.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                if appState.injectionStatus?.available != true {
+                if appState.injectionStatus?.device_control?.permission_granted == false {
                     if appState.injectionStatus?.authorization == "denied" {
-                        Text("macOS currently denies this running engine. A checked entry can belong to an earlier development build, even when it has the same name and path.")
+                        Text("macOS has not granted Device Control Access to Saxon Engine yet.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    Button("Open \(InjectionStatus.settingsName)") {
-                        appState.openInjectionPermissionSettings()
+                    Text("Grant access in the setup guide. Saxon checks it when you return, then waits for the microphone key.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let message = appState.deviceControlRefreshMessage {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(appState.microphoneKeyShortcutActive ? Color.green : Color.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                builtInMicrophoneKeyControls
+                if appState.microphoneKeyShortcutEnabled {
+                    DisclosureGroup("Device Control diagnostics") {
+                        Text(appState.microphoneKeyShortcutDiagnostics)
+                            .font(.system(.caption2, design: .monospaced))
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    .buttonStyle(.borderedProminent)
-
-                    DisclosureGroup("Saxon Engine is listed but still denied?") {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("Development builds are ad-hoc signed. After rebuilding the engine, select the old Saxon Engine row, remove it with −, then use + to add the current bundle and enable it.")
-                                .font(.caption)
-                                .fixedSize(horizontal: false, vertical: true)
-                            if let url = appState.injectionStatus?.permissionApplicationURL {
-                                Button("Show Saxon Engine in Finder") {
-                                    NSWorkspace.shared.activateFileViewerSelecting([url])
-                                }
-                            }
-                        }
-                    }
+                    .padding(.top, 4)
                 }
             }
 
@@ -267,36 +456,93 @@ struct SettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Label("Karabiner F5 Shortcut", systemImage: "keyboard")
-                    Spacer()
-                    setupStatus(appState.karabinerSetupStatus?.ready,
-                                missingLabel: karabinerMissingLabel)
-                }
-                Text("Checks the installed rule, its enabled state in the selected profile, Karabiner's live profile, and Saxon's current key-down/key-up commands.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                if appState.karabinerSetupStatus?.ready != true {
-                    Button(appState.isInstallingKarabinerRule ? "Setting Up F5 Shortcut…" : "Install and Enable F5 Shortcut") {
-                        Task { await appState.setupKarabinerF5Shortcut() }
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(appState.isInstallingKarabinerRule)
-                    Text("Adds the Saxon rule to Karabiner's active profile. If another enabled rule already uses F5, setup stops and leaves that rule unchanged.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if let error = appState.karabinerSetupError {
-                    Text(error).font(.caption).foregroundStyle(.red)
-                }
-            }
+            KarabinerFallbackDisclosure(isExpanded: $showKarabinerFallback)
         }
     }
 
+    private var builtInMicrophoneKeyControls: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label("Built-in Microphone Key", systemImage: "mic")
+                Spacer()
+                if appState.microphoneKeyShortcutActive {
+                    Label("Ready", systemImage: "checkmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                } else if appState.injectionStatus?.device_control?.listener_starting == true {
+                    Label("Starting…", systemImage: "ellipsis.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if appState.microphoneKeyShortcutNeedsPermission {
+                    Label("Needs Device Control Access", systemImage: "exclamationmark.circle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                } else if let error = appState.microphoneKeyShortcutError {
+                    Label("Unavailable", systemImage: "exclamationmark.circle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .help(error)
+                } else {
+                    Label("Disabled", systemImage: "minus.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Toggle("Use the Microphone key for Saxon", isOn: Binding(
+                get: { appState.microphoneKeyShortcutEnabled },
+                set: { appState.setMicrophoneKeyShortcutEnabled($0) }
+            ))
+            Text("Hold the microphone icon key to record. Fn+Microphone (F5) remains separate.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if appState.microphoneKeyShortcutEnabled && !appState.microphoneKeyShortcutActive,
+               appState.injectionStatus?.device_control != nil {
+                Button(appState.microphoneKeyShortcutNeedsPermission ? "Grant Device Control Access" : "Try Again") {
+                    if appState.microphoneKeyShortcutNeedsPermission {
+                        appState.requestMicrophoneKeyShortcutAccess()
+                    } else {
+                        appState.retryMicrophoneKeyListener()
+                    }
+                }
+                .buttonStyle(.bordered)
+                .disabled(appState.injectionStatus?.device_control?.listener_starting == true)
+            }
+            if let error = appState.microphoneKeyShortcutError {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if appState.microphoneKeyShortcutActive {
+                Button(appState.isTestingMicrophoneKeyShortcut
+                       ? "Listening… Press and Release the Microphone Key"
+                       : "Test Microphone Key") {
+                    if appState.isTestingMicrophoneKeyShortcut {
+                        appState.stopMicrophoneKeyShortcutTest()
+                    } else {
+                        appState.startMicrophoneKeyShortcutTest()
+                    }
+                }
+                .buttonStyle(.bordered)
+                if let message = appState.microphoneKeyShortcutTestMessage {
+                    Label(message,
+                          systemImage: appState.microphoneKeyShortcutTestPassed
+                            ? "checkmark.circle.fill" : "keyboard")
+                        .font(.caption)
+                        .foregroundStyle(appState.microphoneKeyShortcutTestPassed ? Color.green : Color.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if appState.microphoneKeyShortcutEnabled && appState.karabinerSetupStatus?.ready == true {
+                Text("Saxon’s Karabiner F5 fallback is also enabled. If both shortcuts use the same physical key, disable one to avoid duplicate recordings.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+    }
+    }
     private var microphonePermissionGranted: Bool? {
         switch appState.microphoneAuthorization {
         case "authorized": return true
@@ -339,15 +585,6 @@ struct SettingsView: View {
         return "Not loaded"
     }
 
-    private var karabinerMissingLabel: String {
-        guard let status = appState.karabinerSetupStatus else { return "Checking…" }
-        if !status.assetCurrent { return "Rule not installed" }
-        if !status.activeProfilePresent { return "No active profile" }
-        if !status.f5RuleEnabled { return "F5 rule not enabled" }
-        if !status.commandMatches { return "Rule needs updating" }
-        return "Karabiner profile not active"
-    }
-
     private var audioSettings: some View {
         Form {
             Section {
@@ -371,7 +608,7 @@ struct SettingsView: View {
                     }
                 }
 
-                Text("System Default follows whatever macOS routes to, so it changes when headphones connect. Choosing a microphone here keeps using it.")
+                Text("Saxon selects your Mac’s built-in microphone by default when available. Your choice here is saved until you choose another microphone.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } header: {
@@ -462,6 +699,93 @@ struct SettingsView: View {
             // Settings while this tab was closed is noticed.
             Task { await appState.loadOutputMode() }
         }
+    }
+}
+
+private struct UninstallConfirmationView: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var appState: AppState
+    @Binding var startError: String?
+    let profile: String
+    let onUninstall: (UninstallMode) async -> Bool
+    @State private var mode: UninstallMode = .standard
+    @State private var isStartingUninstall = false
+
+    private var canUninstall: Bool {
+        !appState.isRecording && !appState.hasPendingRecording &&
+            !appState.transcriptionIsBusy && !appState.modelIsBusy &&
+            !appState.isChangingEngine && !appState.isChangingRecording &&
+            !appState.isDownloadingVoz && appState.downloadingWhisperModel == nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Uninstall Saxon?")
+                .font(.title2.weight(.semibold))
+
+            Picker("Uninstall type", selection: $mode) {
+                ForEach(UninstallMode.allCases) { option in
+                    Text(option.title).tag(option)
+                }
+            }
+            .pickerStyle(.segmented)
+            .disabled(isStartingUninstall)
+
+            Text(mode == .standard
+                 ? "Standard removes the app, shortcut integration, services, cache and logs. Your models, settings and history stay on disk."
+                 : "Complete permanently deletes the app, models, settings, history and retained recordings as well as its integrations.")
+                .font(.subheadline)
+                .fixedSize(horizontal: false, vertical: true)
+            if isStartingUninstall {
+                Label("Preparing uninstall…", systemImage: "hourglass")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            ScrollView {
+                Text(UninstallCoordinator.preview(profile: profile, mode: mode))
+                    .font(.caption)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+            }
+            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+
+            if !canUninstall {
+                Text("Finish or discard any pending recording and wait for model operations to finish before uninstalling.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+            if let startError {
+                Text(startError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(isStartingUninstall)
+                Spacer()
+                Button(mode == .standard ? "Uninstall Saxon" : "Uninstall and Delete Everything", role: .destructive) {
+                    Task {
+                        isStartingUninstall = true
+                        defer { isStartingUninstall = false }
+                        if await onUninstall(mode) { dismiss() }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .disabled(!canUninstall || isStartingUninstall)
+                if isStartingUninstall {
+                    ProgressView().controlSize(.small)
+                }
+            }
+        }
+        .padding(18)
+        .frame(width: 540, height: 600)
+        .onChange(of: mode) { _, _ in startError = nil }
     }
 }
 

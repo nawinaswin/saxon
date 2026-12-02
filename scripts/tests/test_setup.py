@@ -18,9 +18,9 @@ class ShortcutSetupTests(unittest.TestCase):
         manipulator = rule(layout)["rules"][0]["manipulators"][0]
         self.assertFalse(manipulator["to"][0]["repeat"])
         self.assertEqual(shlex.split(manipulator["to"][0]["shell_command"]),
-                         [str(layout.cli), "start"])
+                         [str(layout.cli), "f5-down"])
         self.assertEqual(shlex.split(manipulator["to_after_key_up"][0]["shell_command"]),
-                         [str(layout.cli), "stop"])
+                         [str(layout.cli), "f5-up"])
 
     def test_install_leaves_active_profile_and_other_assets_untouched(self):
         with tempfile.TemporaryDirectory() as home:

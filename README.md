@@ -8,36 +8,31 @@ Local-first macOS dictation using whisper.cpp, Core Audio, a C++ daemon, and a S
 
 ## Build, develop and install
 
-Requirements: macOS 15+, Xcode with Swift 6.2+, CMake 3.20+, Python 3.9+, and a
+Requirements: macOS 15+, Apple's Swift 6.2+ toolchain and macOS SDK, CMake 3.20+, Python 3.9+, and a
 built whisper.cpp checkout (default `~/whisper.cpp`). A dependency built for a newer
 macOS raises the packaged app’s minimum OS version. FFmpeg is an optional
 capture fallback. SwiftPM fetches pinned Voz dependencies on the first build.
 
 ```sh
-make -j3 all       # C++, SwiftUI, Voz, libraries and resources in one signed bundle
+make -j3 all       # C++, SwiftPM SwiftUI/Voz, libraries and resources in one signed bundle
 make test         # Component, interoperability and isolated lifecycle tests
 make run          # Development GUI + daemon, without installation
 ```
 
-`PROFILE=dev` is the default. All Saxon development files stay in this checkout:
+`PROFILE=dev` is the default, with `Saxon Dev.app`, separate preferences/data and
+a separate daemon socket. `make run` and `make debug` verify the daemon is idle,
+stop the previous dev session, then rebuild and launch. Direct package/build
+commands still refuse to replace a running bundle. Normal GUI builds use SwiftPM's
+optimized configuration; `make debug` opts into SwiftPM's debug configuration
+for LLDB. For your normal installation:
 
-- App and helpers: `build/dev/Saxon Dev.app`
-- Config, models, history, GUI preferences: `.local/dev/data/`
-- Logs, cache and socket: `.local/dev/{logs,cache,run}/`
-- Command-line control: `./scripts/dev-ctl start` / `stop` / `permissions`
-
-Use `make run` to launch the GUI and daemon together; quit the GUI to stop the
-session. `make debug` starts LLDB. Quit before rebuilding. `make clean` removes
-build products and preserves `.local`. To install the separate release app in
-`~/Applications`, run `make PROFILE=release install`; use `make run` for the
-project-local development app. For dev Accessibility, select
-`build/dev/Saxon Dev.app/Contents/Helpers/Saxon Engine.app`.
-Microphone and Accessibility grants are still stored by macOS, and cannot be
-made project-local. Changed ad-hoc engine builds can still require a fresh grant.
-Apple tooling may keep its own system caches; Saxon's runtime paths are local.
+```sh
+make PROFILE=release install
+open "$HOME/Applications/Saxon.app"
+```
 
 Whisper and Voz are both included by `make all`; models are downloaded explicitly
-in Settings → Models or with `./scripts/download-model.sh ggml-small.bin`.
+in Settings → Models or with `PROFILE=release ./scripts/download-model.sh ggml-small.bin`.
 Existing model files and settings survive reinstalls. No automatic TCC reset runs
 on build, install, uninstall or launch. Rebuilding an ad-hoc-signed engine can
 require a new permission grant; use a consistent certificate-backed identity for
@@ -48,15 +43,7 @@ LLDB debugging, profile paths, signing, permission repair, migrations, GUI/speec
 tests and the differences between clean, uninstall, dev reset and confirmed purge.
 The [audit results](docs/workflow-audit.md) list executed checks and remaining limitations.
 
-`make PROFILE=release uninstall` asks separately whether to remove the app,
-delete user data (including transcription history and recordings), and delete
-downloaded models. `make purge PROFILE=release` is the confirmed one-command
-choice to delete all three. macOS privacy permission decisions are retained.
-
 The menu-bar item stays deliberately shallow: live status, the record control, warm mode, and recent transcriptions. Everything else — model selection, model management, cloud transcription, language, audio, and history — lives in the settings window, opened from the popover with the app symbol. Recent transcriptions offer a **Copy** context-menu action. The CLI's `start`/`stop` commands support hold-to-talk bindings and paste the result into the focused app. See [Installation](docs/installation.md) for permissions and paths.
-
-The delivery selector in the menu bar and **General → Dictation Output** offers
-**Copy to Clipboard**, **Paste When Done**, and **Type as You Go**.
 
 Microphone capture works without a loaded model, including while a model is loading or unloading. Stopping in the app keeps the audio in memory; it transcribes immediately when a model is ready, or offers **Transcribe** and **Discard** for later. One pending recording is retained until transcription succeeds or you discard it. Pending audio is lost when the daemon exits.
 
@@ -73,26 +60,7 @@ The CLI exposes the same independent operations:
 
 `stop` and `stop-recording` retain their combined stop-and-transcribe behavior. If no model is ready, they stop the microphone, report the model error, and keep the recording for `transcribe-recording`.
 
-Settings that reach the daemon include model selection, the maximum number of models allowed to stay on disk, history retention, microphone selection, Keep Model Warm, the inactivity timeout, and every cloud transcription setting. Language and FFmpeg-path fields still save UI preferences only.
-
-To build .dmg:
-
-From the repo root, build the release app:
-```bash
-make PROFILE=release -j3 all
-```
-It should produce build/release/Saxon.app. Stage it with an Applications shortcut, then create a compressed DMG:
-```bash
-mkdir -p build/release/dmg-root
-ditto build/release/Saxon.app build/release/dmg-root/Saxon.app
-ln -sfn /Applications build/release/dmg-root/Applications
-hdiutil create -volname Saxon \
-  -srcfolder build/release/dmg-root \
-  -ov -format UDZO \
-  build/release/Saxon.dmg
-
-```
-The DMG will be at build/release/Saxon.dmg. For sharing outside your Mac, build with your Developer ID; the repo supports that signing step but doesn’t notarize or staple the DMG. The [distribution notes (line 128)](/Users/nashsak/repos/saxon/docs/installation.md:128) cover the signing configuration.
+Most Settings fields currently save UI preferences only. Settings that reach the daemon: model selection, the maximum number of models allowed to stay on disk, the history retention policy, the microphone to record from, warm mode, and every cloud transcription setting. Automatic inactivity polling is not yet implemented.
 
 ## Choosing a Model
 
@@ -101,7 +69,7 @@ Which model you use is a saved setting, not a loaded one. Pick one in the
 config file, so it is still there after you quit the app or restart the daemon.
 The popover opens showing that model instead of starting from nothing.
 
-Whether the model is **loaded by Saxon** is a separate thing, shown on its
+Whether the model is actually **in memory** is a separate thing, shown on its
 own row and by the status dot:
 
 - **Green, Ready** — the selected model is loaded and ready to transcribe.
@@ -109,29 +77,10 @@ own row and by the status dot:
   wrong; it gets loaded the first time you dictate.
 - **Red** — recording, or an error. **Orange** — loading or transcribing.
 
-**Keep Model Warm** in the popover and General settings controls the same saved
-preference. It loads and retains the selected local engine (Whisper or Voz),
-including after a restart or engine switch. Voz must be downloaded first.
-With **Automatic model memory management** enabled in **Settings → General**,
-turning warmth off starts a fresh inactivity countdown (five minutes by default,
-adjustable in Settings). After the countdown, an idle model is released.
-The blue **Eject** link immediately releases the model and turns warmth off,
-without changing the selection or deleting model files. The next dictation
-loads the model again.
-
-Automatic model memory management is on by default. Turn it off to keep loaded
-Whisper and Voz models in memory across transcriptions, without idle or
-memory-pressure unloading. The choice is saved across restarts. It does not load
-a model by itself; Keep Model Warm still controls loading at startup. Manual
-unloading, Eject, and switching models or engines still work. Turning automatic
-management back on starts a fresh idle countdown and resumes pressure handling.
-
-Warmth retains the model object; macOS can still page its memory out. With
-automatic management enabled, Saxon releases idle models under memory pressure,
-retaining the preference but waiting
-for the next dictation or explicit load before loading again. Capture, inference,
-and model operations are protected from automatic unloading. No synthetic audio,
-periodic inference, or memory locking is used.
+Unloading frees memory and keeps your choice, and there is a **Load now** button
+if you want it resident ahead of time. Warm mode goes further: it holds a model
+at all times, so the daemon loads your saved selection when it starts and loads
+it again when you switch to a different one.
 
 The same operations are available from the CLI:
 
@@ -140,12 +89,6 @@ The same operations are available from the CLI:
 ~/bin/saxdictationctl select-model none                # clear the choice
 ~/bin/saxdictationctl load-model 'Whisper Medium'      # pick and load
 ~/bin/saxdictationctl unload-model                     # free memory, keep the choice
-~/bin/saxdictationctl warm on                          # load and retain the local engine
-~/bin/saxdictationctl warm off                         # start the idle countdown
-~/bin/saxdictationctl memory-management off            # disable automatic unloading
-~/bin/saxdictationctl memory-management on             # resume automatic unloading
-~/bin/saxdictationctl eject-model                      # release now and turn warmth off
-~/bin/saxdictationctl inactivity-timeout 300            # persist an idle timeout in seconds
 ```
 
 ## Choosing a Microphone
@@ -169,13 +112,6 @@ The same operations are available from the CLI:
 ~/bin/saxdictationctl set-input-device BuiltInMicrophoneDevice
 ~/bin/saxdictationctl set-input-device default
 ```
-
-The **Audio** tab also has **Keep Mic Warm**. When enabled, Saxon keeps the
-native microphone stream open between dictations and discards idle audio, which
-can reduce the delay before the first samples arrive. The preference is off by
-default and requires microphone access. macOS shows its microphone indicator
-while the stream is open; Bluetooth headphones may stay in call audio mode and
-use more power. Saxon retries after microphone device changes and capture stalls.
 
 ## Model Management
 
@@ -298,9 +234,12 @@ The same operations are available from the CLI:
 - [Troubleshooting](docs/troubleshooting.md)
 - [macOS Audio Notes](docs/macos-audio-notes.md)
 
+
 ## Credits
 
-<a href="https://lordicon.com/">Icons by Lordicon.com</a>
+- https://github.com/imaginalnika/xhisper
+- https://github.com/drewburchfield/macos-mic-keepwarm
+- <a href="https://lordicon.com/">Icons by Lordicon.com</a>
 
 ## License
 

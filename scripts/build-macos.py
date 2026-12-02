@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from workflow_common import BUILD, REPO, Layout, capture, run, write_json, write_plist, xcode_env, remove_owned
+from workflow_common import BUILD, REPO, Layout, capture, run, write_json, write_plist, developer_env, remove_owned
 
 
 def daemon(layout, extra):
@@ -28,18 +28,73 @@ def voz(layout):
     args = ["xcrun", "swift", "build", "--package-path", str(REPO / "voz"),
             "--scratch-path", str(BUILD / "swiftpm"),
             "--configuration", layout.configuration.lower(), "--disable-automatic-resolution"]
-    run(args, env=xcode_env())  # Both voz and vozd, not just one product.
-    result = run(args + ["--show-bin-path"], env=xcode_env(), stdout=subprocess.PIPE, text=True)
+    run(args, env=developer_env())  # Both voz and vozd, not just one product.
+    result = run(args + ["--show-bin-path"], env=developer_env(), stdout=subprocess.PIPE, text=True)
     write_json(layout.build / "voz-products.json", {"directory": result.stdout.strip()})
 
 
 def app(layout):
-    run(["xcodebuild", "-quiet", "-project", REPO / "macos/Saxon/Saxon.xcodeproj",
-         "-scheme", "Saxon", "-configuration", layout.configuration,
-         "-destination", "platform=macOS,arch=" + os.uname().machine,
-         "-derivedDataPath", layout.build / "xcode", "ONLY_ACTIVE_ARCH=YES",
-         "PRODUCT_BUNDLE_IDENTIFIER=" + layout.bundle_id,
-         "CODE_SIGNING_ALLOWED=NO", "build"], env=xcode_env())
+    configuration = os.environ.get("SAXON_GUI_CONFIGURATION", "release").lower()
+    if configuration not in ("debug", "release"):
+        raise ValueError("SAXON_GUI_CONFIGURATION must be debug or release")
+    package = REPO / "macos/Saxon"
+    scratch = layout.build / ("swiftpm-gui-" + configuration)
+    args = ["xcrun", "swift", "build", "--package-path", package,
+            "--scratch-path", scratch, "--cache-path", scratch / "cache",
+            "--config-path", scratch / "configuration", "--security-path", scratch / "security",
+            "--manifest-cache", "local", "--configuration", configuration,
+            "--disable-automatic-resolution", "--disable-sandbox"]
+    if configuration == "release":
+        args += ["-debug-info-format", "none"]
+    run(args, env=developer_env())
+    result = run(args + ["--show-bin-path"], env=developer_env(),
+                 stdout=subprocess.PIPE, text=True)
+    executable_source = Path(result.stdout.strip()) / "Saxon"
+    if not executable_source.is_file():
+        raise RuntimeError(f"Missing SwiftPM GUI executable: {executable_source}")
+
+    stage = layout.build / "Saxon.gui-source-staging.app"
+    remove_owned(stage, layout.build)
+    contents = stage / "Contents"
+    executable_dir = contents / "MacOS"
+    resource_dir = contents / "Resources"
+    executable_dir.mkdir(parents=True)
+    resource_dir.mkdir()
+    shutil.copy2(executable_source, executable_dir / "Saxon")
+
+    iconset = layout.build / "SaxonAppIcon.iconset"
+    remove_owned(iconset, layout.build)
+    iconset.mkdir()
+    icon_source = package / "Saxon/Assets.xcassets/AppIcon.appiconset"
+    icon_files = {
+        "icon_16x16.png": "icon_16x16@1x.png",
+        "icon_16x16@2x.png": "icon_16x16@2x.png",
+        "icon_32x32.png": "icon_32x32@1x.png",
+        "icon_32x32@2x.png": "icon_32x32@2x.png",
+        "icon_128x128.png": "icon_128x128@1x.png",
+        "icon_128x128@2x.png": "icon_128x128@2x.png",
+        "icon_256x256.png": "icon_256x256@1x.png",
+        "icon_256x256@2x.png": "icon_256x256@2x.png",
+        "icon_512x512.png": "icon_512x512@1x.png",
+        "icon_512x512@2x.png": "icon_512x512@2x.png",
+    }
+    for destination, source in icon_files.items():
+        shutil.copy2(icon_source / source, iconset / destination)
+    run(["iconutil", "-c", "icns", "-o", resource_dir / "AppIcon.icns", iconset])
+
+    for name in ("record5.gif", "transcribe5.gif", "model_loading1.gif", "model_loading_static.png"):
+        shutil.copy2(REPO / "assets" / name, resource_dir / name)
+    info = plistlib.loads((package / "Saxon/Info.plist").read_bytes())
+    info.update(CFBundleIdentifier=layout.bundle_id, CFBundleName=layout.name,
+                CFBundleDisplayName=layout.name, CFBundleExecutable="Saxon",
+                CFBundleIconFile="AppIcon", CFBundleIconName="AppIcon",
+                CFBundlePackageType="APPL", LSMinimumSystemVersion="15.0",
+                LSApplicationCategoryType="public.app-category.utilities",
+                SaxonProfile=layout.profile)
+    write_plist(contents / "Info.plist", info)
+    layout.gui_app_source.parent.mkdir(parents=True, exist_ok=True)
+    remove_owned(layout.gui_app_source, layout.gui_app_source.parent)
+    stage.rename(layout.gui_app_source)
 
 
 def dependencies(binary):
@@ -139,7 +194,7 @@ def fingerprint(paths, settings):
 
 def package(layout):
     products = Path(json.loads((layout.build / "voz-products.json").read_text())["directory"])
-    app_source = layout.build / "xcode/Build/Products" / layout.configuration / "Saxon.app"
+    app_source = layout.gui_app_source
     daemon_source = layout.build / "daemon/saxdictationd"
     cli_source = layout.build / "daemon/saxdictationctl"
     identity = os.environ.get("SAXON_SIGNING_IDENTITY", "-")
@@ -178,6 +233,9 @@ def package(layout):
     executable_dir.mkdir(parents=True)
     resource_dir = engine / "Contents/Resources"
     resource_dir.mkdir()
+    app_icon = app_source / "Contents/Resources/AppIcon.icns"
+    if not app_icon.is_file(): raise RuntimeError(f"Missing app icon required by the engine bundle: {app_icon}")
+    shutil.copy2(app_icon, resource_dir / "AppIcon.icns")
     pairs = [(daemon_source, executable_dir / "saxdictationd"), (cli_source, executable_dir / "saxdictationctl"),
              (products / "vozd", executable_dir / "vozd"), (products / "voz", executable_dir / "voz")]
     for source, destination in pairs: shutil.copy2(source, destination)
@@ -186,6 +244,7 @@ def package(layout):
     write_plist(engine / "Contents/Info.plist", {
         "CFBundleIdentifier": layout.engine_id, "CFBundleName": layout.name + " Engine",
         "CFBundleDisplayName": layout.name + " Engine", "CFBundleExecutable": "saxdictationd",
+        "CFBundleIconFile": "AppIcon",
         "CFBundlePackageType": "APPL", "CFBundleVersion": "2", "CFBundleShortVersionString": "1.1",
         "LSBackgroundOnly": True, "LSMinimumSystemVersion": minimum,
         "NSMicrophoneUsageDescription": "Saxon records microphone audio only when you start dictation.",
@@ -206,7 +265,7 @@ def package(layout):
     write_json(stamp, {"fingerprint": signature, "profile": layout.profile, "minimum_macos": minimum,
                        "signing": "ad-hoc" if identity == "-" else "certificate"})
     print(f"Complete bundle: {layout.artifact} (requires macOS {minimum}+ including its dependencies)")
-    if identity == "-": print("Ad-hoc signing: changed engine builds require a fresh permission grant. GUI-only edits keep the engine's code identity.")
+    if identity == "-": print("Ad-hoc signing: macOS permission grants may need to be repeated after changing the app or engine. Use a stable signing identity for production builds.")
 
 
 if __name__ == "__main__":

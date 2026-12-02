@@ -72,6 +72,8 @@ int main() {
         delivery.clear();
         paste_text("", copy, send);
         check(delivery.empty(), "empty transcription must not paste the old clipboard");
+        paste_text(" \t\n", copy, send);
+        check(delivery.empty(), "whitespace transcription must not paste the old clipboard");
         rejects([&] {
             paste_text("new text", [](const std::string&) { throw std::runtime_error("pbcopy failed"); }, send);
         }, "copy failure must be reported");
@@ -104,6 +106,8 @@ int main() {
         rejects([&] { command({"memory-management"}); }, "missing memory management value accepted");
         rejects([&] { command({"memory-management", "maybe"}); }, "invalid memory management value accepted");
         check(command({"eject-model"}).request == R"({"command":"eject_model"})", "eject model");
+        check(command({"f5-down"}).request == R"({"command":"start_recording","params":{"shortcut_event":"f5_down"}})", "F5 press event");
+        check(command({"f5-up"}).request == R"({"command":"stop_recording","params":{"shortcut_event":"f5_up"}})", "F5 release event");
         check(command({"inactivity-timeout", "600"}).request == R"({"command":"set_inactivity_timeout","params":{"seconds":600}})", "idle timeout");
         rejects([&] { command({"inactivity-timeout", "0"}); }, "zero idle timeout accepted");
         check(command({"load-model", "Whisper Medium"}).request == R"({"command":"load_model","params":{"name":"Whisper Medium"}})", "model name");

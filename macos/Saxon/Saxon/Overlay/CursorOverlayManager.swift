@@ -59,7 +59,7 @@ final class CursorOverlayManager: ObservableObject {
         nonisolated(unsafe) let mouseMonitor = mouseMonitor
         nonisolated(unsafe) let keyMonitor = keyMonitor
         nonisolated(unsafe) let activationObserver = activationObserver
-        nonisolated(unsafe) let pendingAnchorUpdate = pendingAnchorUpdate
+        let pendingAnchorUpdate = pendingAnchorUpdate
         nonisolated(unsafe) let pointerGlobalMonitor = pointerGlobalMonitor
         nonisolated(unsafe) let pointerLocalMonitor = pointerLocalMonitor
         

@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
 #include <fcntl.h>
 #include <poll.h>
 #include <spawn.h>
@@ -184,6 +185,42 @@ bool VozEngine::downloadModel(std::string* error,
     }
     if (!ok && error) *error = failure;
     return ok;
+}
+
+bool VozEngine::deleteModel(std::string* error) {
+    if (streaming_.load() || loading_.load()) {
+        if (error) *error = "Wait until Voz finishes before deleting its model";
+        return false;
+    }
+    unloadModel();
+
+    const char* configured = std::getenv("SAXON_VOZ_CACHE_ROOT");
+    const char* home = std::getenv("HOME");
+    std::filesystem::path root;
+    if (configured && *configured) root = configured;
+    else if (home && *home) root = std::filesystem::path(home) / "Library/Caches/desert-ant-models";
+    else {
+        if (error) *error = "The Voz model cache location is unavailable";
+        return false;
+    }
+    if (!root.is_absolute()) {
+        if (error) *error = "The Voz model cache location must be an absolute path";
+        return false;
+    }
+
+    root = root.lexically_normal();
+    const auto model_cache = (root / "desert-ant-labs" / "voz").lexically_normal();
+    if (model_cache == root || model_cache == model_cache.root_path()) {
+        if (error) *error = "Refusing to delete an unsafe Voz model cache path";
+        return false;
+    }
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(model_cache, filesystem_error);
+    if (filesystem_error) {
+        if (error) *error = "Could not delete the Voz model: " + filesystem_error.message();
+        return false;
+    }
+    return true;
 }
 
 bool VozEngine::startStreaming(const TranscriptionOptions& options, TextSink sink, std::string* error) {
@@ -738,11 +775,16 @@ void VozEngine::checkInactivityTimeout(std::chrono::seconds timeout) {
 }
 
 void VozEngine::pumpLoop() {
+    std::vector<int16_t> observed_audio;
     while (!stopping_.load()) {
         size_t target = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            target = next_sample_offset_ + chunk_samples_;
+            const size_t initial_chunk = static_cast<size_t>(sample_rate_) * 300 / 1000;
+            const size_t chunk = next_sample_offset_ == 0
+                ? std::min(chunk_samples_, std::max<size_t>(initial_chunk, 1))
+                : chunk_samples_;
+            target = next_sample_offset_ + chunk;
         }
 
         // Woken either by enough audio arriving or by the
@@ -757,12 +799,10 @@ void VozEngine::pumpLoop() {
         // so wait for the rest rather than sending a fragment.
         if (available < target && capture_.isCapturing()) continue;
 
-        appendNewAudio();
+        auto new_audio = capture_.copyCapturedAudioFrom(observed_audio.size());
+        observed_audio.insert(observed_audio.end(), new_audio.begin(), new_audio.end());
+        appendAudio(observed_audio);
     }
-}
-
-void VozEngine::appendNewAudio() {
-    appendAudio(capture_.getCapturedAudio());
 }
 
 void VozEngine::appendAudio(const std::vector<int16_t>& audio) {

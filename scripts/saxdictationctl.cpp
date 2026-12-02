@@ -3,8 +3,10 @@
 
 #include "../daemon/src/ipc/json_response.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <charconv>
+#include <cctype>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
@@ -143,7 +145,9 @@ void copy_text(const std::string& text) {
 void paste_text(const std::string& text,
                 const std::function<void(const std::string&)>& copy = copy_text,
                 const std::function<std::string(const std::string&)>& send = send_command) {
-    if (text.empty()) return;
+    if (std::all_of(text.begin(), text.end(), [](unsigned char character) {
+            return std::isspace(character);
+        })) return;
     copy(text);
     // The daemon owns the Accessibility grant. Ask that same process to paste
     // after pbcopy has finished, including when Karabiner launches this client.
@@ -176,6 +180,13 @@ Command make_command(int argc, char* argv[]) {
     int expected_argc = 2;
     if (action == "start" || action == "start-recording") command = "start_recording";
     else if (action == "stop" || action == "stop-recording") command = "stop_recording";
+    else if (action == "f5-down") {
+        command = "start_recording";
+        params = R"({"shortcut_event":"f5_down"})";
+    } else if (action == "f5-up") {
+        command = "stop_recording";
+        params = R"({"shortcut_event":"f5_up"})";
+    }
     else if (action == "stop-capture") command = "stop_capture";
     else if (action == "transcribe-recording") command = "transcribe_recording";
     else if (action == "discard-recording") command = "discard_recording";
@@ -389,13 +400,17 @@ Command make_command(int argc, char* argv[]) {
     if (argc != expected_argc) throw std::runtime_error("unexpected arguments for " + action);
     std::string request = "{\"command\":" + json_string(command);
     if (!params.empty()) request += ",\"params\":" + params;
-    return {request + "}", action == "stop", action == "start" || action == "stop"};
+    const bool stopAction = action == "stop" || action == "f5-up";
+    const bool holdToTalkAction = action == "start" || action == "stop" ||
+                                  action == "f5-down" || action == "f5-up";
+    return {request + "}", stopAction, holdToTalkAction};
 }
 
 void usage(const char* executable, std::ostream& out) {
     out << "Usage: " << executable << " <command> [arguments]\n"
         << "Commands:\n"
         << "  start | stop                 Record; stop copies and pastes transcription\n"
+        << "  f5-down | f5-up             F5 recording with shortcut activity reporting\n"
         << "  start-recording | stop-recording  Record and print the JSON response\n"
         << "  stop-capture                 Stop microphone; keep audio for later\n"
         << "  transcribe-recording         Transcribe saved audio with the loaded model\n"

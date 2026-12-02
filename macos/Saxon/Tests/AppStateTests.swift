@@ -16,7 +16,7 @@ import Combine
     func showTranscribingOverlay() { mode = "transcribing" }
 }
 @MainActor final class AnimatedMenuBarIcon {
-    enum Mode { case idle, recording, transcribing }
+    enum Mode { case idle, recording, loading, transcribing }
     static let shared = AnimatedMenuBarIcon()
     private(set) var animationEnabled = true
     func setAnimationEnabled(_ enabled: Bool) { animationEnabled = enabled }
@@ -24,7 +24,114 @@ import Combine
 }
 
 @main struct AppStateTests {
+    static func testUninstallCleanupFixtures() throws {
+        let manager = FileManager.default
+        let home = manager.temporaryDirectory.appendingPathComponent("SaxonUninstallTests-\(UUID().uuidString)")
+        defer { try? manager.removeItem(at: home) }
+        let root = home.appendingPathComponent(".config/karabiner", isDirectory: true)
+        let assets = root.appendingPathComponent("assets/complex_modifications", isDirectory: true)
+        try manager.createDirectory(at: assets, withIntermediateDirectories: true)
+
+        let releaseDescription = "Saxon: F5 down starts, F5 up stops dictation"
+        let devDescription = "Saxon Dev: F5 down starts, F5 up stops dictation"
+        let owned: [String: Any] = ["description": releaseDescription, "manipulators": [["type": "basic"]]]
+        let devOwned: [String: Any] = ["description": devDescription, "manipulators": [["type": "basic"]]]
+        let userRule: [String: Any] = ["description": "User custom shortcut", "manipulators": [["type": "basic"]]]
+        let legacyOwned: [String: Any] = ["description": "F5 triggers dictation start and stop", "manipulators": [[
+            "type": "basic", "from": ["key_code": "f5"],
+            "to": [["shell_command": "$HOME/bin/saxdictationctl f5-down"]],
+            "to_after_key_up": [["shell_command": "$HOME/bin/saxdictationctl f5-up"]]
+        ]]]
+        let unrelatedLegacyLabel: [String: Any] = ["description": "F5 triggers dictation start and stop", "manipulators": [[
+            "type": "basic", "from": ["key_code": "f5"], "to": [["key_code": "escape"]]
+        ]]]
+        let config: [String: Any] = ["profiles": [
+            ["name": "Current", "complex_modifications": ["rules": [owned, userRule, devOwned, legacyOwned, unrelatedLegacyLabel]]],
+            ["name": "Backup", "complex_modifications": ["rules": [owned, legacyOwned]]]
+        ]]
+        let configURL = root.appendingPathComponent("karabiner.json")
+        try JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted]).write(to: configURL)
+        let assetURL = assets.appendingPathComponent("saxon-release.json")
+        let asset: [String: Any] = ["title": "Saxon", "rules": [owned, userRule, legacyOwned, unrelatedLegacyLabel]]
+        try JSONSerialization.data(withJSONObject: asset, options: [.prettyPrinted]).write(to: assetURL)
+
+        let firstReport = UninstallCoordinator.cleanupKarabiner(home: home, profile: "release")
+        precondition(!firstReport.contains(where: { $0.hasPrefix("FAILED") }))
+        let cleaned = try JSONSerialization.jsonObject(with: Data(contentsOf: configURL)) as! [String: Any]
+        let profiles = cleaned["profiles"] as! [[String: Any]]
+        let activeRules = ((profiles[0]["complex_modifications"] as! [String: Any])["rules"] as! [[String: Any]])
+        let backupRules = ((profiles[1]["complex_modifications"] as! [String: Any])["rules"] as! [[String: Any]])
+        precondition(activeRules.contains(where: { $0["description"] as? String == devDescription }))
+        precondition(activeRules.contains(where: { $0["description"] as? String == "User custom shortcut" }))
+        precondition(activeRules.contains(where: { $0["description"] as? String == "F5 triggers dictation start and stop" }))
+        precondition(!activeRules.contains(where: { $0["description"] as? String == releaseDescription }))
+        precondition(!activeRules.contains(where: { ($0["manipulators"] as? [[String: Any]])?.first?["to_after_key_up"] != nil }))
+        precondition(backupRules.isEmpty)
+        let cleanedAsset = try JSONSerialization.jsonObject(with: Data(contentsOf: assetURL)) as! [String: Any]
+        let assetRules = cleanedAsset["rules"] as! [[String: Any]]
+        precondition(assetRules.count == 2)
+        precondition(assetRules.contains(where: { $0["description"] as? String == "User custom shortcut" }))
+        precondition(assetRules.contains(where: { $0["description"] as? String == "F5 triggers dictation start and stop" }))
+        let backups = try manager.contentsOfDirectory(atPath: root.path).filter { $0.contains("saxon-uninstall-backup") }
+        let assetBackups = try manager.contentsOfDirectory(atPath: assets.path)
+            .filter { $0.contains("saxon-uninstall-backup") }
+        precondition(backups.count == 1 && assetBackups.count == 1,
+                     "Edited Karabiner configuration and asset should each be backed up")
+
+        let afterFirstRun = try Data(contentsOf: configURL)
+        let secondReport = UninstallCoordinator.cleanupKarabiner(home: home, profile: "release")
+        precondition(!secondReport.contains(where: { $0.hasPrefix("FAILED") }))
+        let afterSecondRun = try Data(contentsOf: configURL)
+        let backupsAfterSecondRun = try manager.contentsOfDirectory(atPath: root.path)
+            .filter { $0.contains("saxon-uninstall-backup") }
+        let assetBackupsAfterSecondRun = try manager.contentsOfDirectory(atPath: assets.path)
+            .filter { $0.contains("saxon-uninstall-backup") }
+        precondition(afterSecondRun == afterFirstRun, "Repeated cleanup must be idempotent")
+        precondition(backupsAfterSecondRun.count == 1 && assetBackupsAfterSecondRun.count == 1)
+
+        let malformedHome = home.appendingPathComponent("Malformed", isDirectory: true)
+        let malformedRoot = malformedHome.appendingPathComponent(".config/karabiner", isDirectory: true)
+        try manager.createDirectory(at: malformedRoot, withIntermediateDirectories: true)
+        let malformedURL = malformedRoot.appendingPathComponent("karabiner.json")
+        let malformedData = Data("{ invalid".utf8)
+        try malformedData.write(to: malformedURL)
+        let malformedReport = UninstallCoordinator.cleanupKarabiner(home: malformedHome, profile: "release")
+        precondition(malformedReport.contains(where: { $0.hasPrefix("FAILED") }))
+        let unchangedMalformedData = try Data(contentsOf: malformedURL)
+        precondition(unchangedMalformedData == malformedData)
+
+        let symlinkHome = home.appendingPathComponent("Symlink", isDirectory: true)
+        let symlinkRoot = symlinkHome.appendingPathComponent(".config/karabiner", isDirectory: true)
+        let externalConfig = home.appendingPathComponent("external-karabiner.json")
+        try manager.createDirectory(at: symlinkRoot, withIntermediateDirectories: true)
+        let externalConfigData = try JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted])
+        try externalConfigData.write(to: externalConfig)
+        let symlinkConfig = symlinkRoot.appendingPathComponent("karabiner.json")
+        try manager.createSymbolicLink(at: symlinkConfig, withDestinationURL: externalConfig)
+        let symlinkReport = UninstallCoordinator.cleanupKarabiner(home: symlinkHome, profile: "release")
+        precondition(symlinkReport.contains(where: { $0.contains("symlinked path") }))
+        let symlinkDestination = try manager.destinationOfSymbolicLink(atPath: symlinkConfig.path)
+        let untouchedConfig = try Data(contentsOf: externalConfig)
+        precondition(symlinkDestination == externalConfig.path && untouchedConfig == externalConfigData)
+
+        let missingHome = home.appendingPathComponent("Missing", isDirectory: true)
+        let missingReport = UninstallCoordinator.cleanupKarabiner(home: missingHome, profile: "release")
+        precondition(missingReport.allSatisfy { !$0.hasPrefix("FAILED") })
+        let repeatedMissingReport = UninstallCoordinator.cleanupKarabiner(home: missingHome, profile: "release")
+        precondition(repeatedMissingReport == missingReport)
+
+        let support = home.appendingPathComponent("Application Support/Saxon", isDirectory: true)
+        let standardPaths = UninstallCoordinator.persistentDataCleanupPaths(
+            mode: .standard, support: support, home: home, bundleID: "com.saxon.app", engineID: "com.saxon.engine")
+        let completePaths = UninstallCoordinator.persistentDataCleanupPaths(
+            mode: .complete, support: support, home: home, bundleID: "com.saxon.app", engineID: "com.saxon.engine")
+        precondition(standardPaths.isEmpty, "Standard uninstall must preserve persistent user data")
+        precondition(completePaths.contains(support) && completePaths.count == 3,
+                     "Complete uninstall must include support data and both preference domains")
+    }
+
     @MainActor static func main() async throws {
+        try testUninstallCleanupFixtures()
         let fixtures = try String(contentsOfFile: CommandLine.arguments[1], encoding: .utf8)
         let responses = try fixtures.split(separator: "\n").map {
             try JSONDecoder().decode(IPCResponse.self, from: Data($0.utf8))
@@ -130,6 +237,15 @@ import Combine
         for _ in 0..<5 { _ = await state.refreshStatus() }
         precondition(changes == 0, "Idle polling must not redraw an unchanged UI")
         subscription.cancel()
+
+        _ = try await client.send(IPCRequest(command: "test_f5_down"))
+        _ = await state.refreshStatus()
+        precondition(state.lastShortcutEvent == "f5_down")
+        precondition(state.shortcutFeedback == "F5 press reached Saxon")
+        _ = try await client.send(IPCRequest(command: "test_f5_up"))
+        _ = await state.refreshStatus()
+        precondition(state.lastShortcutEvent == "f5_up")
+        precondition(state.shortcutFeedback == "F5 release reached Saxon")
 
         _ = try await client.send(IPCRequest(command: "test_recording"))
         _ = await state.refreshStatus()

@@ -26,3 +26,6 @@
     - model management for on-disk offline model
     - cloud endpoint and  api request formatter
     - setup with karabiner config installer
+
+
+    One more thing I'm realizing is that all the other apps that have to get device control and data access permission are just being told by the operating system itself to close the app and reopen it. In fact, the settings window itself gives you a pop-up to say, "Close and reopen the app," and that's when it works properly. I just checked, and it is, so I don't know. We should also probably do that somehow. Closing and reopening it should be done, I guess, since the dev folder is somewhere hidden, and I can't open the dev folder properly as an app for some reason. Whenever I open it, it just opens its content. I just stopped doing it, but I guess I should probably just open it and check it also after some time. 

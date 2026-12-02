@@ -7,6 +7,8 @@
 #include "audio/microphone_permission.h"
 
 #include <cmath>
+#include <algorithm>
+#include <cstring>
 #include <thread>
 #include <utility>
 
@@ -17,6 +19,7 @@ namespace {
 // Prefetching the samples sink keeps the append off the capture thread's hot
 // path, so a slow consumer does not stall the device callback.
 constexpr size_t kSamplesReserveBytes = 1 << 20;
+constexpr int kPreRollSeconds = 2;
 
 std::string defaultInputDeviceUID() {
     for (const auto& device : listAudioInputDevices()) {
@@ -28,6 +31,7 @@ std::string defaultInputDeviceUID() {
 }
 
 AudioCapture::AudioCapture(const AudioCaptureConfig& config) : config_(config) {
+    pre_roll_buffer_.resize(static_cast<size_t>(std::max(config_.sample_rate, 1)) * kPreRollSeconds);
     // "coreaudio" is the default, but a platform without it, or a device the
     // audio unit refuses, falls back to FFmpeg rather than failing to record.
     if (config_.backend != "ffmpeg") {
@@ -45,7 +49,7 @@ AudioCapture::~AudioCapture() {
     shutdown();
 }
 
-bool AudioCapture::startCapture() {
+bool AudioCapture::startCapture(uint64_t key_down_timestamp_ns) {
     const auto requested_at = AudioCaptureTimeline::Clock::now();
     std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
     const bool backend_was_running = backend_ && backend_->isRunning();
@@ -53,9 +57,10 @@ bool AudioCapture::startCapture() {
         std::lock_guard<std::mutex> lock(mutex_);
         // A duplicate start on a live recording preserves its samples and timing.
         if (capturing_ && backend_was_running) return true;
-        timeline_.begin(requested_at);
+        timeline_.begin(requested_at, key_down_timestamp_ns);
         diagnostics_input_device_ = config_.input_device_uid;
         capturing_ = true;
+        recording_start_timestamp_ns_ = key_down_timestamp_ns;
         audio_buffer_.clear();
         audio_buffer_.reserve(kSamplesReserveBytes / sizeof(int16_t));
         last_error_.clear();
@@ -63,14 +68,15 @@ bool AudioCapture::startCapture() {
         report_.nominal_rate = config_.sample_rate;
         started_at_ = requested_at;
         have_started_at_ = true;
+        appendPreRollLocked(key_down_timestamp_ns, requested_at);
     }
 
-    // A warm CoreAudio stream stays attached to the device while idle, but
-    // should only convert samples once a recording has actually begun.
+    // A warm CoreAudio stream already maintains a two-second preroll window;
+    // otherwise start conversion when recording begins.
     if (backend_) backend_->setSampleProcessingEnabled(true);
 
     // A warm backend is already reading the device. Reusing it avoids the
-    // hardware wake-up delay; its earlier idle samples were discarded.
+    // hardware wake-up delay, and the preroll is trimmed to the key-down time.
     if (!backend_was_running && !startBackend()) {
         if (backend_) backend_->setSampleProcessingEnabled(false);
         std::lock_guard<std::mutex> lock(mutex_);
@@ -125,7 +131,10 @@ void AudioCapture::stopCapture() {
         std::lock_guard<std::mutex> lock(mutex_);
         keep_warm = keep_warm_;
     }
-    if (keep_warm) backend_->setSampleProcessingEnabled(false);
+    // Warm mode keeps collecting into a fixed two-second preroll ring. Only
+    // that ring is retained while idle; samples before the next key press are
+    // trimmed away when a recording begins.
+    if (keep_warm) backend_->setSampleProcessingEnabled(true);
     if (!keep_warm) backend_->stop();
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -133,6 +142,7 @@ void AudioCapture::stopCapture() {
         // Stop accepting idle frames before rate correction/copying, while
         // leaving the backend itself alive when warm mode is enabled.
         capturing_ = false;
+        recording_start_timestamp_ns_ = 0;
     }
     applyRateGuard();
     {
@@ -165,7 +175,7 @@ bool AudioCapture::setKeepWarm(bool enabled, std::string* error) {
             std::lock_guard<std::mutex> lock(mutex_);
             keep_warm_ = true;
         }
-        if (backend_) backend_->setSampleProcessingEnabled(false);
+        if (backend_) backend_->setSampleProcessingEnabled(true);
         if (!backend_->isRunning() && !startBackend() && error) {
             // The preference remains enabled and the recovery monitor retries
             // when an input device returns or CoreAudio recovers.
@@ -180,6 +190,7 @@ bool AudioCapture::setKeepWarm(bool enabled, std::string* error) {
         std::lock_guard<std::mutex> lock(mutex_);
         keep_warm_ = false;
     }
+    if (backend_) backend_->setSampleProcessingEnabled(false);
     if (backend_) backend_->stop();
     warm_monitor_changed_.notify_all();
     return true;
@@ -216,8 +227,8 @@ bool AudioCapture::startBackend() {
         last_error_ = "No audio capture backend is available on this system";
         return false;
     }
-    CaptureSampleSink sink = [this](const int16_t* samples, size_t count) {
-        onSamples(samples, count);
+    CaptureSampleSink sink = [this](const int16_t* samples, size_t count, uint64_t first_sample_time_ns) {
+        onSamples(samples, count, first_sample_time_ns);
     };
     const bool started = backend_->start(config_, sink);
     const auto now = AudioCaptureTimeline::Clock::now();
@@ -232,7 +243,6 @@ bool AudioCapture::startBackend() {
     last_error_.clear();
     active_device_uid_ = active_uid;
     warm_started_at_ = now;
-    last_sample_at_ = now;
     return true;
 }
 
@@ -257,14 +267,12 @@ void AudioCapture::restartWarmBackendIfNeeded() {
     std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
     std::string selected_uid;
     std::string active_uid;
-    AudioCaptureTimeline::Clock::time_point last_sample;
     AudioCaptureTimeline::Clock::time_point started;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!keep_warm_ || capturing_ || shutting_down_) return;
         selected_uid = config_.input_device_uid;
         active_uid = active_device_uid_;
-        last_sample = last_sample_at_;
         started = warm_started_at_;
     }
     const std::string expected_uid = selected_uid.empty()
@@ -276,10 +284,12 @@ void AudioCapture::restartWarmBackendIfNeeded() {
         return;
     }
     const bool changed_device = !expected_uid.empty() && expected_uid != active_uid;
-    const auto last_audio = now - last_sample;
     const auto session_age = now - started;
-    const bool stalled = running && session_age > std::chrono::seconds(15) &&
-        last_audio > std::chrono::seconds(15);
+    const auto last_callback = backend_ ? backend_->lastInputCallbackAt()
+                                       : AudioCaptureTimeline::Clock::time_point{};
+    const bool callback_stalled = last_callback == AudioCaptureTimeline::Clock::time_point{} ||
+        now - last_callback > std::chrono::seconds(15);
+    const bool stalled = running && session_age > std::chrono::seconds(15) && callback_stalled;
     if (running && !changed_device && !stalled) return;
 
     if (backend_) backend_->stop();
@@ -322,6 +332,13 @@ std::string AudioCapture::getInputDevice() const {
 std::vector<int16_t> AudioCapture::getCapturedAudio() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return audio_buffer_;
+}
+
+std::vector<int16_t> AudioCapture::copyCapturedAudioFrom(size_t offset) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (offset >= audio_buffer_.size()) return {};
+    return std::vector<int16_t>(audio_buffer_.begin() + static_cast<std::ptrdiff_t>(offset),
+                                audio_buffer_.end());
 }
 
 size_t AudioCapture::waitForSampleCount(size_t minimum, std::chrono::milliseconds timeout) {
@@ -368,23 +385,126 @@ AudioCaptureDiagnostics AudioCapture::diagnostics() const {
     return report;
 }
 
-void AudioCapture::onSamples(const int16_t* samples, size_t count) {
+void AudioCapture::onSamples(const int16_t* samples, size_t count, uint64_t first_sample_time_ns) {
     if (count == 0) return;
     const auto received_at = AudioCaptureTimeline::Clock::now();
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        last_sample_at_ = received_at;
-        // Keep Mic Warm consumes audio only to keep the hardware path active.
-        // Nothing captured while idle enters the recording buffer or timeline.
-        if (!capturing_) return;
+        if (!capturing_) {
+            if (keep_warm_) retainPreRollLocked(samples, count, first_sample_time_ns);
+            return;
+        }
+        size_t offset = 0;
+        if (recording_start_timestamp_ns_ > 0 && first_sample_time_ns > 0 &&
+            first_sample_time_ns < recording_start_timestamp_ns_) {
+            const uint64_t delta_ns = recording_start_timestamp_ns_ - first_sample_time_ns;
+            const uint64_t numerator = delta_ns * static_cast<uint64_t>(std::max(config_.sample_rate, 1));
+            offset = static_cast<size_t>((numerator + 999'999'999ULL) / 1'000'000'000ULL);
+            if (offset >= count) return;
+            first_sample_time_ns += static_cast<uint64_t>(offset) * 1'000'000'000ULL /
+                static_cast<uint64_t>(std::max(config_.sample_rate, 1));
+            samples += offset;
+            count -= offset;
+        }
         // No logging, formatting, or extra worker thread on the audio callback.
-        timeline_.received(count, received_at);
-        if (audio_buffer_.size() + count > audio_buffer_.capacity()) {
-            audio_buffer_.reserve(audio_buffer_.size() + count);
+        timeline_.received(count, received_at, first_sample_time_ns, config_.sample_rate);
+        const size_t required = audio_buffer_.size() + count;
+        if (required > audio_buffer_.capacity()) {
+            const size_t capacity = audio_buffer_.capacity();
+            const size_t max_capacity = audio_buffer_.max_size();
+            const size_t geometric = capacity > max_capacity / 2
+                ? required : std::max<size_t>(capacity * 2, 4096);
+            audio_buffer_.reserve(std::max(required, geometric));
         }
         audio_buffer_.insert(audio_buffer_.end(), samples, samples + count);
     }
     capture_changed_.notify_all();
+}
+
+void AudioCapture::popOldestPreRollSegmentLocked() {
+    if (pre_roll_segment_count_ == 0) return;
+    const auto& oldest = pre_roll_segments_[pre_roll_segment_head_];
+    pre_roll_sample_count_ -= std::min(pre_roll_sample_count_, oldest.count);
+    pre_roll_segment_head_ = (pre_roll_segment_head_ + 1) % kPreRollSegmentCapacity;
+    --pre_roll_segment_count_;
+}
+
+void AudioCapture::retainPreRollLocked(const int16_t* samples, size_t count,
+                                       uint64_t first_sample_time_ns) {
+    const size_t capacity = pre_roll_buffer_.size();
+    const size_t rate = static_cast<size_t>(std::max(config_.sample_rate, 1));
+    if (capacity == 0 || first_sample_time_ns == 0) return;
+    if (count > capacity) {
+        const size_t discard = count - capacity;
+        samples += discard;
+        count = capacity;
+        first_sample_time_ns += static_cast<uint64_t>(discard) * 1'000'000'000ULL / rate;
+    }
+
+    size_t samples_to_discard = pre_roll_sample_count_ + count > capacity
+        ? pre_roll_sample_count_ + count - capacity : 0;
+    while (samples_to_discard > 0 && pre_roll_segment_count_ > 0) {
+        auto& oldest = pre_roll_segments_[pre_roll_segment_head_];
+        if (samples_to_discard >= oldest.count) {
+            samples_to_discard -= oldest.count;
+            popOldestPreRollSegmentLocked();
+        } else {
+            oldest.buffer_start = (oldest.buffer_start + samples_to_discard) % capacity;
+            oldest.first_sample_time_ns += static_cast<uint64_t>(samples_to_discard) * 1'000'000'000ULL / rate;
+            oldest.count -= samples_to_discard;
+            pre_roll_sample_count_ -= samples_to_discard;
+            samples_to_discard = 0;
+        }
+    }
+    while (pre_roll_segment_count_ >= kPreRollSegmentCapacity) popOldestPreRollSegmentLocked();
+
+    const size_t first_copy = std::min(count, capacity - pre_roll_write_index_);
+    std::copy_n(samples, first_copy, pre_roll_buffer_.begin() + static_cast<std::ptrdiff_t>(pre_roll_write_index_));
+    if (first_copy < count) {
+        std::copy_n(samples + first_copy, count - first_copy, pre_roll_buffer_.begin());
+    }
+    const size_t tail = (pre_roll_segment_head_ + pre_roll_segment_count_) % kPreRollSegmentCapacity;
+    pre_roll_segments_[tail] = {first_sample_time_ns, pre_roll_write_index_, count};
+    ++pre_roll_segment_count_;
+    pre_roll_sample_count_ += count;
+    pre_roll_write_index_ = (pre_roll_write_index_ + count) % capacity;
+}
+
+void AudioCapture::appendPreRollLocked(uint64_t key_down_timestamp_ns,
+                                       AudioCaptureTimeline::Time requested_at) {
+    const size_t capacity = pre_roll_buffer_.size();
+    const uint64_t rate = static_cast<uint64_t>(std::max(config_.sample_rate, 1));
+    if (key_down_timestamp_ns == 0 || capacity == 0) return;
+
+    for (size_t index = 0; index < pre_roll_segment_count_; ++index) {
+        const auto& segment = pre_roll_segments_[(pre_roll_segment_head_ + index) % kPreRollSegmentCapacity];
+        const uint64_t duration_ns = static_cast<uint64_t>(segment.count) * 1'000'000'000ULL / rate;
+        const uint64_t segment_end_ns = segment.first_sample_time_ns + duration_ns;
+        if (segment_end_ns <= key_down_timestamp_ns) continue;
+        size_t offset = 0;
+        if (segment.first_sample_time_ns < key_down_timestamp_ns) {
+            const uint64_t delta_ns = key_down_timestamp_ns - segment.first_sample_time_ns;
+            offset = static_cast<size_t>((delta_ns * rate + 999'999'999ULL) / 1'000'000'000ULL);
+        }
+        if (offset >= segment.count) continue;
+        size_t remaining = segment.count - offset;
+        size_t read_index = (segment.buffer_start + offset) % capacity;
+        uint64_t packet_start_ns = segment.first_sample_time_ns +
+            static_cast<uint64_t>(offset) * 1'000'000'000ULL / rate;
+        while (remaining > 0) {
+            const size_t chunk = std::min(remaining, capacity - read_index);
+            audio_buffer_.insert(audio_buffer_.end(), pre_roll_buffer_.begin() + static_cast<std::ptrdiff_t>(read_index),
+                                 pre_roll_buffer_.begin() + static_cast<std::ptrdiff_t>(read_index + chunk));
+            timeline_.received(chunk, requested_at, packet_start_ns, config_.sample_rate);
+            packet_start_ns += static_cast<uint64_t>(chunk) * 1'000'000'000ULL / rate;
+            remaining -= chunk;
+            read_index = 0;
+        }
+    }
+    pre_roll_segment_head_ = 0;
+    pre_roll_segment_count_ = 0;
+    pre_roll_sample_count_ = 0;
+    pre_roll_write_index_ = 0;
 }
 
 void AudioCapture::applyRateGuard() {

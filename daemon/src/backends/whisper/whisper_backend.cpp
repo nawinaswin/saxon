@@ -134,18 +134,25 @@ StreamPass WhisperBackend::pump(const std::vector<int16_t>& samples, bool final_
 }
 
 void WhisperBackend::run() {
+    std::vector<int16_t> observed_audio;
     while (!stopping_.load()) {
         size_t target;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            target = next_sample_offset_ + static_cast<size_t>(chunk_samples_);
+            const size_t initial_chunk = static_cast<size_t>(sample_rate_) * 300 / 1000;
+            const size_t chunk = next_sample_offset_ == 0
+                ? std::min(static_cast<size_t>(chunk_samples_), std::max<size_t>(initial_chunk, 1))
+                : static_cast<size_t>(chunk_samples_);
+            target = next_sample_offset_ + chunk;
         }
         capture_.waitForSampleCount(target, std::chrono::milliseconds(100));
         if (stopping_.load()) break;
         const size_t available = capture_.capturedSampleCount();
         if (available < target && capture_.isCapturing()) continue;
         if (!available) break;
-        pump(false);
+        auto new_audio = capture_.copyCapturedAudioFrom(observed_audio.size());
+        observed_audio.insert(observed_audio.end(), new_audio.begin(), new_audio.end());
+        if (!observed_audio.empty()) pump(observed_audio, false);
         if (!capture_.isCapturing()) break;
     }
 }

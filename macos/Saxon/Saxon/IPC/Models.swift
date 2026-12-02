@@ -5,9 +5,38 @@ import AppKit
 @MainActor enum SaxonPrivacySettings {
     @discardableResult
     static func open(_ anchor: String) -> Bool {
-        guard let url = URL(string:
-            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?\(anchor)") else { return false }
+        let host: String
+        if #available(macOS 26, *) {
+            host = "com.apple.settings.PrivacySecurity.extension"
+        } else {
+            host = "com.apple.preference.security"
+        }
+        guard let url = URL(string: "x-apple.systempreferences:\(host)?\(anchor)") else { return false }
         return NSWorkspace.shared.open(url)
+    }
+
+    @discardableResult
+    static func openPrivacySecurity() -> Bool {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension") else {
+            return false
+        }
+        return NSWorkspace.shared.open(url)
+    }
+
+    @discardableResult
+    static func openKeyboardAccessSettings() -> Bool {
+        // Suppressing a key uses PostEvent access. macOS groups it under
+        // Accessibility on older releases and Device Control / System & App
+        // Protection Override on newer releases. Keep the deep link anchored
+        // to that permission category instead of opening the Privacy & Security
+        // root settings page.
+        return open("Privacy_Accessibility")
+    }
+
+    static var keyboardControlPermissionName: String {
+        if #available(macOS 27.3, *) { return "System & App Protection Override" }
+        if #available(macOS 27, *) { return "Device Control and Data Access" }
+        return "Accessibility"
     }
 }
 
@@ -59,6 +88,16 @@ struct DaemonModelInfo: Codable, Identifiable, Equatable {
     enum CodingKeys: String, CodingKey {
         case name, path, description, available, loaded
         case sizeBytes = "size_bytes"
+    }
+
+    init(name: String, path: String, description: String, sizeBytes: Int64,
+         available: Bool, loaded: Bool) {
+        self.name = name
+        self.path = path
+        self.description = description
+        self.sizeBytes = sizeBytes
+        self.available = available
+        self.loaded = loaded
     }
 
     // A daemon that predates model management omits the last two fields, so
@@ -204,10 +243,27 @@ struct AudioInputDevice: Codable, Identifiable, Equatable {
     let id: String
     let name: String
     let isDefault: Bool
+    let isBuiltIn: Bool
 
     enum CodingKeys: String, CodingKey {
         case id, name
         case isDefault = "is_default"
+        case isBuiltIn = "is_built_in"
+    }
+
+    init(id: String, name: String, isDefault: Bool, isBuiltIn: Bool = false) {
+        self.id = id
+        self.name = name
+        self.isDefault = isDefault
+        self.isBuiltIn = isBuiltIn
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(String.self, forKey: .id)
+        name = try values.decode(String.self, forKey: .name)
+        isDefault = try values.decode(Bool.self, forKey: .isDefault)
+        isBuiltIn = try values.decodeIfPresent(Bool.self, forKey: .isBuiltIn) ?? false
     }
 
     // The system default has no saved id, so it is a separate picker row.
@@ -425,6 +481,7 @@ struct InjectionStatus: Codable, Equatable {
     var executable_path: String? = nil
     var accessibility_trusted: Bool? = nil
     var event_posting_preflight: Bool? = nil
+    var device_control: DeviceControlStatus? = nil
 
     var permissionApplicationURL: URL? {
         guard let path = executable_path else { return nil }
@@ -437,14 +494,29 @@ struct InjectionStatus: Codable, Equatable {
     }
 
     var explanation: String {
-        if available { return "Saxon can type into other apps." }
+        if available { return "Saxon Engine has Device Control Access for typing and the microphone key." }
         return reason ?? "Saxon is not allowed to type into other apps."
     }
 
     static var settingsName: String {
+        if #available(macOS 27.3, *) { return "System & App Protection Override" }
         if #available(macOS 27, *) { return "Device Control and Data Access" }
         return "Accessibility"
     }
+}
+
+struct DeviceControlStatus: Codable, Equatable {
+    let permission_granted: Bool
+    let enabled: Bool
+    let listener_active: Bool
+    var listener_starting: Bool? = nil
+    var listener_error: String? = nil
+    let testing: Bool
+    let test_passed: Bool
+    let keyboard_events: UInt64
+    let microphone_key_events: UInt64
+    let last_key_code: Int64
+    let last_event_type: String
 }
 
 // The output mode as the daemon holds it, with the timings that decide how often
@@ -576,6 +648,8 @@ struct IPCResponse: Codable {
     let streaming: Bool?
     let stream_has_typed_text: Bool?
     let stream_error: String?
+    let shortcut_event: String?
+    let shortcut_event_ms: Int64?
     let `data`: [String: AnyCodable]?
 }
 
@@ -638,6 +712,7 @@ struct AnyCodable: Codable {
 enum DaemonCommand {
     case status
     case startRecording
+    case startRecordingAt(keyDownTimestampNanoseconds: UInt64)
     case stopRecording
     case stopCapture
     case transcribeRecording
@@ -678,17 +753,21 @@ enum DaemonCommand {
     case getInputInjection
     // Only ever sent from an explicit button: the macOS prompt it raises is modal.
     case requestInputInjection
+    case setMicrophoneKeyEnabled(enabled: Bool)
+    case beginMicrophoneKeyTest
+    case stopMicrophoneKeyTest
     case pasteClipboard
     case getEngine
     case setEngine(engine: String)
     case getVozStatus
     case vozDownload
+    case vozDelete
     case shutdown
 
     var commandString: String {
         switch self {
         case .status: return "status"
-        case .startRecording: return "start_recording"
+        case .startRecording, .startRecordingAt: return "start_recording"
         case .stopRecording: return "stop_recording"
         case .stopCapture: return "stop_capture"
         case .transcribeRecording: return "transcribe_recording"
@@ -722,11 +801,15 @@ enum DaemonCommand {
         case .setOutputMode: return "set_output_mode"
         case .getInputInjection: return "get_input_injection"
         case .requestInputInjection: return "request_input_injection"
+        case .setMicrophoneKeyEnabled: return "set_microphone_key_enabled"
+        case .beginMicrophoneKeyTest: return "begin_microphone_key_test"
+        case .stopMicrophoneKeyTest: return "stop_microphone_key_test"
         case .pasteClipboard: return "paste_clipboard"
         case .getEngine: return "get_engine"
         case .setEngine: return "set_engine"
         case .getVozStatus: return "voz_status"
         case .vozDownload: return "voz_download"
+        case .vozDelete: return "voz_delete"
         case .shutdown: return "shutdown"
         }
     }
@@ -737,9 +820,12 @@ enum DaemonCommand {
              .transcribeRecording, .discardRecording, .unloadModel, .listModels,
              .getRetention, .shutdown, .clearHistory, .listAudioDevices,
              .getCloud, .clearCloudAPIKey, .testCloud, .getOutputMode,
-             .getInputInjection, .requestInputInjection, .requestMicrophoneAccess, .getEngine,
-             .pasteClipboard, .getVozStatus, .vozDownload, .ejectModel:
+             .getInputInjection, .requestInputInjection, .beginMicrophoneKeyTest,
+             .stopMicrophoneKeyTest, .requestMicrophoneAccess, .getEngine,
+             .pasteClipboard, .getVozStatus, .vozDownload, .vozDelete, .ejectModel:
             return nil
+        case .startRecordingAt(let timestamp):
+            return ["key_down_timestamp_ns": AnyCodable(timestamp)]
         case .loadModel(let name):
             return ["name": AnyCodable(name)]
         // An empty name clears the selection, so the key is always sent.
@@ -751,6 +837,8 @@ enum DaemonCommand {
             return ["seconds": AnyCodable(seconds)]
         case .setOutputMode(let mode):
             return ["mode": AnyCodable(mode)]
+        case .setMicrophoneKeyEnabled(let enabled):
+            return ["enabled": AnyCodable(enabled)]
         case .setEngine(let engine):
             return ["engine": AnyCodable(engine)]
         case .setMaxModels(let max):
@@ -819,6 +907,8 @@ enum DaemonCommand {
             // 467 MB over a slow link; the daemon's own deadline is
             // longer still, this only has to outlast the answer.
             return 1800
+        case .vozDelete:
+            return 120
         default:
             return 15
         }

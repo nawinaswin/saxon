@@ -32,15 +32,19 @@ public:
     using Clock = std::chrono::steady_clock;
     using Time = Clock::time_point;
 
-    void begin(Time now) {
+    void begin(Time now, uint64_t trigger_time_ns = 0) {
         ++session_id_;
         // A start request can queue while the preceding capture is stopping.
         idle_before_start_ms_ = ended_ ? std::optional<double>(std::max(0.0, milliseconds(now, *ended_)))
                                       : std::nullopt;
         requested_ = now;
+        trigger_time_ns_ = trigger_time_ns;
         backend_started_.reset();
         first_audio_.reset();
         last_audio_.reset();
+        precise_first_audio_ms_.reset();
+        last_packet_end_ns_.reset();
+        previous_packet_samples_ = 0;
         ended_.reset();
         failed_ = false;
         stopping_ = false;
@@ -50,11 +54,32 @@ public:
 
     void backendStarted(Time now) { backend_started_ = now; }
 
-    void received(size_t count, Time now) {
+    void received(size_t count, Time now, uint64_t packet_start_ns = 0, int sample_rate = 0) {
         if (!requested_ || ended_ || count == 0) return;
-        if (!first_audio_) first_audio_ = now;
-        if (last_audio_) max_gap_ms_ = std::max(max_gap_ms_, milliseconds(now, *last_audio_));
+        if (!first_audio_) {
+            first_audio_ = now;
+            if (trigger_time_ns_ > 0 && packet_start_ns > 0) {
+                const double offset = packet_start_ns >= trigger_time_ns_
+                    ? static_cast<double>(packet_start_ns - trigger_time_ns_) / 1'000'000.0
+                    : -static_cast<double>(trigger_time_ns_ - packet_start_ns) / 1'000'000.0;
+                precise_first_audio_ms_ = offset;
+            }
+        }
+        if (packet_start_ns > 0 && sample_rate > 0) {
+            if (last_packet_end_ns_ && packet_start_ns > *last_packet_end_ns_) {
+                const double gap = static_cast<double>(packet_start_ns - *last_packet_end_ns_) / 1'000'000.0;
+                max_gap_ms_ = std::max(max_gap_ms_, gap);
+            }
+            last_packet_end_ns_ = packet_start_ns +
+                static_cast<uint64_t>(count) * 1'000'000'000ULL / static_cast<uint64_t>(sample_rate);
+        } else if (last_audio_ && sample_rate > 0) {
+            // Fallback for capture backends that do not expose source timestamps.
+            const auto expected = *last_audio_ + std::chrono::duration_cast<Clock::duration>(
+                std::chrono::duration<double>(static_cast<double>(previous_packet_samples_) / sample_rate));
+            if (now > expected) max_gap_ms_ = std::max(max_gap_ms_, milliseconds(now, expected));
+        }
         last_audio_ = now;
+        previous_packet_samples_ = count;
         received_samples_ += count;
     }
 
@@ -81,7 +106,8 @@ public:
         const auto end = ended_.value_or(now);
         result.elapsed_ms = milliseconds(end, *requested_);
         if (backend_started_) result.backend_start_ms = milliseconds(*backend_started_, *requested_);
-        if (first_audio_) result.first_audio_ms = milliseconds(*first_audio_, *requested_);
+        if (first_audio_) result.first_audio_ms = precise_first_audio_ms_.value_or(
+            milliseconds(*first_audio_, *requested_));
         if (last_audio_) result.last_audio_age_ms = milliseconds(end, *last_audio_);
         result.max_audio_gap_ms = std::max(max_gap_ms_, result.last_audio_age_ms.value_or(0));
         result.received_samples = received_samples_;
@@ -103,6 +129,10 @@ private:
 
     uint64_t session_id_ = 0;
     std::optional<Time> requested_, backend_started_, first_audio_, last_audio_, ended_;
+    uint64_t trigger_time_ns_ = 0;
+    std::optional<uint64_t> last_packet_end_ns_;
+    std::optional<double> precise_first_audio_ms_;
+    size_t previous_packet_samples_ = 0;
     std::optional<double> idle_before_start_ms_;
     bool failed_ = false;
     bool stopping_ = false;

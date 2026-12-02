@@ -34,7 +34,7 @@ def main():
         try:
             assert build() == 0, "Initial build failed"
             products = Path(json.loads((layout.build / "voz-products.json").read_text())["directory"])
-            app_source = layout.build / "xcode/Build/Products" / layout.configuration / "Saxon.app"
+            app_source = layout.gui_app_source
             binaries = [layout.build / "daemon/saxdictationd", layout.build / "daemon/saxdictationctl",
                         products / "vozd", products / "voz", app_source / "Contents/MacOS/Saxon",
                         layout.artifact / "Contents/MacOS/Saxon", layout.executable(layout.artifact)]

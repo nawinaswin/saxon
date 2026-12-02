@@ -54,9 +54,10 @@ stops only the selected profile's known executable paths and launch agents.
 `make all` includes Whisper support and Voz. `make voz` alone builds only that
 component and does not assemble an app. Check the packaged helper through
 `make diagnose` and Models → Recognizer. Installation never downloads models.
-`~/bin/saxdictationctl list-models` reports Whisper inventory; Voz has a separate
-model download control. Existing symlinks are preserved; inspect a missing
-model's exact path instead of deleting the entire model directory.
+In Settings → Models, use **Download** beside a missing Whisper model; Voz has a
+separate download control. `~/bin/saxdictationctl list-models` reports Whisper
+inventory. Existing symlinks are preserved; inspect a missing model's exact path
+instead of deleting the entire model directory.
 
 ```sh
 PROFILE=release ./scripts/download-model.sh ggml-small.bin

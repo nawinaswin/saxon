@@ -26,6 +26,7 @@ class Layout:
         self.configuration = "Debug" if profile == "dev" else "Release"
         self.build = BUILD / profile
         self.artifact = self.build / (self.name + ".app")
+        self.gui_app_source = self.build / "gui-source" / "Saxon.app"
         self.app = self.home / "Applications" / (self.name + ".app")
         self.data = self.home / "Library/Application Support" / self.name
         self.cache = self.home / "Library/Caches" / self.name
@@ -77,8 +78,11 @@ def capture(args):
     return run(args, stdout=subprocess.PIPE, text=True).stdout.strip()
 
 
-def xcode_env():
+def developer_env():
     env = os.environ.copy()
+    module_cache = BUILD / "clang-module-cache"
+    module_cache.mkdir(parents=True, exist_ok=True)
+    env["CLANG_MODULE_CACHE_PATH"] = str(module_cache)
     if not env.get("DEVELOPER_DIR"):
         for name in ("Xcode.app", "Xcode-beta.app"):
             path = Path("/Applications") / name / "Contents/Developer"

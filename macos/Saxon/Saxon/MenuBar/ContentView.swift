@@ -58,6 +58,12 @@ struct ContentView: View {
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
             }
+
+            if let feedback = appState.shortcutFeedback {
+                Label(feedback, systemImage: "keyboard")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .padding(12)
         .frame(width: 280)

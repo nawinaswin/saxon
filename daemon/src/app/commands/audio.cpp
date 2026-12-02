@@ -19,7 +19,8 @@ std::string Daemon::audioDeviceResponse() const {
     for (size_t i = 0; i < devices.size(); ++i) {
         result += "{\"id\":\"" + jsonEscape(devices[i].id) + "\",";
         result += "\"name\":\"" + jsonEscape(devices[i].name) + "\",";
-        result += "\"is_default\":" + std::string(devices[i].is_default ? "true" : "false") + "}";
+        result += "\"is_default\":" + std::string(devices[i].is_default ? "true" : "false") + ",";
+        result += "\"is_built_in\":" + std::string(devices[i].is_built_in ? "true" : "false") + "}";
         if (i + 1 < devices.size()) result += ",";
     }
     result += "],\"input_device\":\"" + jsonEscape(current) + "\"";

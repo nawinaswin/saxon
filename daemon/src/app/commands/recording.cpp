@@ -7,9 +7,22 @@
 #include "backends/voz/voz_engine.h"
 #include "session/dictation_session.h"
 #include "output/text_injector.h"
+#include <algorithm>
+#include <charconv>
+#include <cctype>
 #include <iostream>
 
 namespace saxon {
+
+namespace {
+
+bool hasTranscribedText(const std::string& text) {
+    return std::any_of(text.begin(), text.end(), [](unsigned char character) {
+        return !std::isspace(character);
+    });
+}
+
+} // namespace
 
 std::string Daemon::recordingResponse() const {
     auto recording = state_.session->status();
@@ -51,7 +64,8 @@ std::string Daemon::finishStreamingResponse() {
     else state_.session->cancelStreaming();
     const std::string text = state_.session->typedText();
     const std::string injection_error = state_.session->lastError();
-    if (audio) state_.session->finishTranscription(injection_error.empty());
+    const bool has_text = hasTranscribedText(text);
+    if (audio) state_.session->finishTranscription(injection_error.empty() && has_text);
     // Model changes must remain blocked through the final decode and teardown.
     if (!engineIsVoz()) state_.model_manager->onInferenceEnd();
 
@@ -82,6 +96,10 @@ std::string Daemon::finishStreamingResponse() {
             "\",\"transcription\":\"" + jsonEscape(text) +
             "\",\"delivery\":\"partial\",\"recording\":false,\"pending_recording\":" +
             std::string(state_.session->status().pending ? "true" : "false") + "}\n";
+    }
+    if (!has_text) {
+        return errorResponse("empty_transcription",
+            "No speech was recognized. The recording is kept in memory; check the microphone and selected engine, then retry.");
     }
     std::string response = "\"transcription\":\"" + jsonEscape(text) +
         "\",\"text\":\"" + jsonEscape(text) +
@@ -181,7 +199,13 @@ std::string Daemon::transcribeRecording() {
 
     if (!result.success) {
         state_.session->finishTranscription(false);
-        return errorResponse("transcription_failed", result.error_message);
+        return errorResponse("transcription_failed",
+            result.error_message.empty() ? failure_label : result.error_message);
+    }
+    if (!hasTranscribedText(result.text)) {
+        state_.session->finishTranscription(false);
+        return errorResponse("empty_transcription",
+            "No speech was recognized by " + model_label + ". The recording is kept in memory; check the microphone and selected engine, then retry.");
     }
 
     TranscriptionEntry entry;
@@ -241,7 +265,16 @@ std::optional<std::string> Daemon::handleRecordingCommand(
             }
         }
 
-        auto result = state_.session->start();
+        uint64_t key_down_timestamp_ns = 0;
+        const std::string timestamp = trimmed(getJsonValue(request_json, "key_down_timestamp_ns"));
+        if (!timestamp.empty()) {
+            const auto parsed = std::from_chars(timestamp.data(), timestamp.data() + timestamp.size(),
+                                                key_down_timestamp_ns);
+            if (parsed.ec != std::errc{} || parsed.ptr != timestamp.data() + timestamp.size()) {
+                return errorResponse("invalid_params", "key_down_timestamp_ns must be an unsigned integer");
+            }
+        }
+        auto result = state_.session->start(key_down_timestamp_ns);
         logCaptureDiagnostics();
         if (!result.ok) return errorResponse(result.error, result.message);
 

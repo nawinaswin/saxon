@@ -4,6 +4,7 @@
 #include "audio/audio_capture_diagnostics.h"
 
 #include <chrono>
+#include <array>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
@@ -41,10 +42,10 @@ public:
     explicit AudioCapture(const AudioCaptureConfig& config);
     ~AudioCapture();
 
-    bool startCapture();
+    bool startCapture(uint64_t key_down_timestamp_ns = 0);
     void stopCapture();
-    // Keep the native input stream open while idle. Idle samples are discarded;
-    // the next startCapture adopts the already running backend.
+    // Keep the native input stream open while idle and retain a short fixed
+    // preroll so the first samples around a key press are not lost.
     bool setKeepWarm(bool enabled, std::string* error = nullptr);
     bool keepWarmEnabled() const;
     bool keepWarmActive() const;
@@ -58,6 +59,9 @@ public:
     std::string getInputDevice() const;
 
     std::vector<int16_t> getCapturedAudio() const;
+    // Copy only samples after `offset`. Streaming consumers use this to avoid
+    // repeatedly copying the entire recording while holding the capture lock.
+    std::vector<int16_t> copyCapturedAudioFrom(size_t offset) const;
     void clearCapturedAudio();
     std::string getLastError() const;
 
@@ -85,7 +89,10 @@ private:
     // device clock is not resampled away.
     static constexpr double kRateTolerance = 0.02;
 
-    void onSamples(const int16_t* samples, size_t count);
+    void onSamples(const int16_t* samples, size_t count, uint64_t first_sample_time_ns);
+    void retainPreRollLocked(const int16_t* samples, size_t count, uint64_t first_sample_time_ns);
+    void appendPreRollLocked(uint64_t key_down_timestamp_ns, AudioCaptureTimeline::Time requested_at);
+    void popOldestPreRollSegmentLocked();
     void applyRateGuard();
     bool startBackend();
     void warmMonitorLoop();
@@ -100,13 +107,25 @@ private:
     std::mutex lifecycle_mutex_;
     std::condition_variable capture_changed_;
     std::vector<int16_t> audio_buffer_;
+    struct PreRollSegment {
+        uint64_t first_sample_time_ns = 0;
+        size_t buffer_start = 0;
+        size_t count = 0;
+    };
+    static constexpr size_t kPreRollSegmentCapacity = 4096;
+    std::vector<int16_t> pre_roll_buffer_;
+    std::array<PreRollSegment, kPreRollSegmentCapacity> pre_roll_segments_{};
+    size_t pre_roll_write_index_ = 0;
+    size_t pre_roll_sample_count_ = 0;
+    size_t pre_roll_segment_head_ = 0;
+    size_t pre_roll_segment_count_ = 0;
+    uint64_t recording_start_timestamp_ns_ = 0;
     bool capturing_ = false;
     bool keep_warm_ = false;
     bool shutting_down_ = false;
     std::string last_error_;
     std::string active_device_uid_;
     std::chrono::steady_clock::time_point warm_started_at_{};
-    std::chrono::steady_clock::time_point last_sample_at_{};
     std::thread warm_monitor_;
     std::condition_variable warm_monitor_changed_;
 

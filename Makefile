@@ -2,7 +2,7 @@
 PROFILE ?= dev
 export PROFILE
 export CONFIRM SERVICE
-.PHONY: all daemon app voz package test test-build test-app test-gui test-speech test-launchd run debug install reinstall uninstall purge clean reset-dev reset-permissions diagnose resolve
+.PHONY: all daemon app voz package test test-build test-app test-gui test-speech test-launchd run debug prepare-run install reinstall uninstall purge clean reset-dev reset-permissions diagnose resolve
 
 all: package
 package: daemon app voz
@@ -27,10 +27,16 @@ test-speech: all
 	@python3 scripts/test-workflow.py --profile "$(PROFILE)" --speech
 test-launchd: all
 	@python3 scripts/test-workflow.py --profile "$(PROFILE)" --launchd
-run: all
+run:
+	@python3 scripts/lifecycle.py prepare-run --profile "$(PROFILE)"
+	@$(MAKE) all PROFILE="$(PROFILE)"
 	@python3 scripts/lifecycle.py run --profile "$(PROFILE)"
-debug: all
+debug:
+	@python3 scripts/lifecycle.py prepare-run --profile "$(PROFILE)"
+	@SAXON_GUI_CONFIGURATION=debug $(MAKE) all PROFILE="$(PROFILE)"
 	@python3 scripts/lifecycle.py debug --profile "$(PROFILE)" --component "$(or $(COMPONENT),app)"
+prepare-run:
+	@python3 scripts/lifecycle.py prepare-run --profile "$(PROFILE)"
 install:
 	@if [ "$(PROFILE)" != "release" ]; then echo "Use make run for development. Install the user app with make PROFILE=release install."; exit 1; fi
 	@$(MAKE) all PROFILE=release

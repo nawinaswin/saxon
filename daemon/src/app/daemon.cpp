@@ -11,6 +11,7 @@
 #include "backends/cloud/cloud_transcriber.h"
 #include "backends/whisper/whisper_backend.h"
 #include "output/text_injector.h"
+#include "output/microphone_key_monitor.h"
 #include "audio/microphone_permission.h"
 #include "backends/voz/voz_engine.h"
 #include <iostream>
@@ -153,11 +154,25 @@ bool Daemon::start() {
         return false;
     }
 
+    microphone_key_monitor_ = std::make_unique<MicrophoneKeyMonitor>(
+        [this](bool down, uint64_t timestamp_ns) {
+            const std::string request = down
+                ? "{\"command\":\"start_recording\",\"key_down_timestamp_ns\":\"" +
+                    std::to_string(timestamp_ns) + "\"}"
+                : "{\"command\":\"stop_recording\"}";
+            const std::string response = handleCommand(request);
+            if (response.find("\"ok\":false") != std::string::npos) {
+                std::cerr << "[device_control] microphone key action failed: " << response << std::endl;
+            }
+        });
+    microphone_key_monitor_->refresh();
+
     std::cout << "saxdictationd started, listening on " << state_.config->socket_path << std::endl;
     return true;
 }
 
 void Daemon::stop() {
+    microphone_key_monitor_.reset();
     if (ipc_server_) {
         ipc_server_->stop();
     }
@@ -249,6 +264,15 @@ bool Daemon::isStreamingOutput() const {
 std::string Daemon::handleCommand(const std::string& request_json) {
     const auto command = getJsonValue(request_json, "command");
     if (command.empty()) return errorResponse("invalid_command", "No command specified");
+    const auto shortcut_event = getJsonValue(request_json, "shortcut_event");
+    if ((command == "start_recording" && shortcut_event == "f5_down") ||
+        (command == "stop_recording" && shortcut_event == "f5_up")) {
+        const auto now = std::chrono::system_clock::now().time_since_epoch();
+        const auto timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
+        std::lock_guard<std::mutex> lock(shortcut_event_mutex_);
+        shortcut_event_ = shortcut_event;
+        shortcut_event_ms_ = timestamp > shortcut_event_ms_ ? timestamp : shortcut_event_ms_ + 1;
+    }
     if (command == "status") return statusResponse();
     if (command == "shutdown") {
         should_shutdown_ = true;

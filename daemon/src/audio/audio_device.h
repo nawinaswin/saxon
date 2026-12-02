@@ -14,6 +14,8 @@ struct AudioInputDevice {
     // True for the microphone macOS currently routes to by default. The
     // default is the only entry that follows the user plugging in headphones.
     bool is_default = false;
+    // True for built-in microphones such as the internal MacBook microphone.
+    bool is_built_in = false;
 };
 
 // The system's input devices. Empty on platforms without CoreAudio, and

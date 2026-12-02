@@ -21,8 +21,8 @@ def rule(layout):
             "manipulators": [{
                 "type": "basic",
                 "from": {"key_code": "f5", "modifiers": {"optional": ["any"]}},
-                "to": [{"shell_command": command("start"), "repeat": False}],
-                "to_after_key_up": [{"shell_command": command("stop")}],
+                "to": [{"shell_command": command("f5-down"), "repeat": False}],
+                "to_after_key_up": [{"shell_command": command("f5-up")}],
             }],
         }],
     }

@@ -111,10 +111,10 @@ bool TextInjector::isAvailable(std::string* reason) {
 }
 
 void TextInjector::requestPermission() {
-    if (isAvailable()) return;
-    // Only reached from the explicit request_input_injection command. This
-    // system prompt is asynchronous, so status continues checking after return.
-    IOHIDRequestAccess(kIOHIDRequestTypePostEvent);
+    // Keep the user-triggered request aligned with the Core Graphics API used
+    // by the working event-tap probe. The system prompt is asynchronous, so
+    // status continues checking after this call returns.
+    if (!CGPreflightPostEventAccess()) CGRequestPostEventAccess();
 }
 
 bool TextInjector::typeText(const std::string& text, std::string* error) {

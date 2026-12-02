@@ -3,8 +3,8 @@
     "manipulators": [
         {
             "from": { "key_code": "f5" },
-            "to": [{ "shell_command": "osascript -e 'display notification \"Starting dictation\" with title \"Saxon\"'; \"$HOME/bin/saxdictationctl\" start" }],
-            "to_after_key_up": [{ "shell_command": "osascript -e 'display notification \"Stopping dictation\" with title \"Saxon\"'; \"$HOME/bin/saxdictationctl\" stop" }],
+            "to": [{ "shell_command": "$HOME/bin/saxdictationctl f5-down", "repeat": false }],
+            "to_after_key_up": [{ "shell_command": "$HOME/bin/saxdictationctl f5-up" }],
             "type": "basic"
         }
     ]

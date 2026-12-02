@@ -8,12 +8,12 @@
 ## Requirements
 
 - Source targets macOS 15 or newer. Packaging raises the declared minimum if a supplied library requires a newer OS. The local Whisper build used during this audit requires macOS 26, so the resulting bundle declares macOS 26+. To support macOS 15, rebuild that external dependency with a 15.0 deployment target too.
-- Full Xcode with Swift 6.2 or newer, CMake 3.20+, Python 3.9+, and a C++20 compiler. SQLite and the Apple frameworks come from the macOS SDK.
+- Apple's Swift 6.2 or newer toolchain with the macOS SDK, CMake 3.20+, Python 3.9+, and a C++20 compiler. SQLite and Apple frameworks come from the macOS SDK.
 - A built whisper.cpp checkout or install prefix. The default search location is `~/whisper.cpp`; configure another with `./scripts/build.sh -DWHISPER_ROOT=/path/to/whisper.cpp`. Repeat with `PROFILE=release` for that profile's separate CMake cache.
 - Network access on the first SwiftPM build to fetch the versions pinned in `voz/Package.resolved`. `make resolve` is the explicit dependency-resolution command.
 - FFmpeg is optional, external, and used only when `audio.backend` is `ffmpeg`. Its default executable is `ffmpeg` on PATH. Core Audio is the default capture backend.
 
-The scripts honor `DEVELOPER_DIR`, otherwise detect Xcode or Xcode-beta, and never change global `xcode-select`. Builds target the current Mac's architecture. Intel builds and older supported macOS versions need separate validation; this workflow was exercised on Apple Silicon.
+The scripts honor `DEVELOPER_DIR`, otherwise use the selected Apple developer tools, and never change global `xcode-select`. The GUI and Voz use incremental SwiftPM builds; normal GUI builds are optimized, and `make debug` opts into SwiftPM's debug configuration for LLDB. Builds target the current Mac's architecture. Intel builds and older supported macOS versions need separate validation; this workflow was exercised on Apple Silicon.
 
 ## Commands
 
@@ -21,14 +21,14 @@ The scripts honor `DEVELOPER_DIR`, otherwise detect Xcode or Xcode-beta, and nev
 
 | Command | Effect |
 | --- | --- |
-| `make -j3 all` | Incrementally build C++, SwiftUI, **both `voz` and `vozd`**, copy resources and dependent libraries, sign and verify one complete app |
+| `make -j3 all` | Incrementally build C++, SwiftUI with SwiftPM, **both `voz` and `vozd`**, copy resources and dependent libraries, sign and verify one complete app |
 | `make test` | Run C++ and Swift interoperability/permission/preferences tests plus isolated install, migration, reinstall, rollback and uninstall tests |
 | `make test-build` | Verify no-op compilation, unchanged engine identity after a GUI resource change, and nonzero make failure on invalid signing; run serially with other builds |
 | `make test-gui` | Launch the real GUI against fixture data and render Models, General and Appearance without microphone or screen capture |
 | `make test-launchd` | Test a uniquely named fixture LaunchAgent, automatic restart and process cleanup |
 | `make test-speech` | Transcribe sample audio with packaged Voz and the C++ bridge; requires an already downloaded model, performs no download |
 | `make run` | Run the dev bundle directly, with a temporary LaunchAgent and dev data; no installation |
-| `make debug` | Same environment, GUI under LLDB; enter `run` in LLDB |
+| `make debug` | Same environment, GUI built with SwiftPM's debug configuration under LLDB; enter `run` in LLDB |
 | `make debug COMPONENT=daemon` | Attach LLDB to the dev daemon running under launchd |
 | `make debug COMPONENT=voz` | Run packaged `vozd` under LLDB; its input is framed JSON Lines/PCM |
 | `make PROFILE=release install` / `reinstall` | Build, stage and verify the release app, install it in `~/Applications`, register it, and start its LaunchAgent |
@@ -39,7 +39,7 @@ The scripts honor `DEVELOPER_DIR`, otherwise detect Xcode or Xcode-beta, and nev
 | `make purge PROFILE=release` | Confirmed removal of the app and all profile-owned persistent data, including history, recordings, preferences and managed models |
 | `make diagnose` | Paths, signing requirements and live typing permission without prompting or printing config contents |
 
-Run the build and lifecycle commands serially with respect to another invocation. `-j3` parallelizes independent components inside one build. Component compilers remain incremental; unchanged bundle contents are not re-signed. Library bytes, static resources and entitlements participate in packaging invalidation. A failing component or test returns a nonzero exit status. Finish/discard pending audio and quit `make run`/LLDB before rebuilding its running bundle; packaging refuses to replace an active bundle. Installed builds can remain running while a new build is prepared.
+Run the build and lifecycle commands serially with respect to another invocation. `-j3` parallelizes independent components inside one build. Component compilers remain incremental; unchanged bundle contents are not re-signed. Library bytes, static resources and entitlements participate in packaging invalidation. A failing component or test returns a nonzero exit status. `make run` and `make debug` check for pending audio and stop an idle dev session before rebuilding; they refuse to stop an active recording or an unresponsive daemon. Direct packaging still refuses to replace an active bundle. Installed builds can remain running while a new build is prepared.
 
 `make run` uses the dev bundle and data in the checkout with a temporary LaunchAgent, then stops that agent when the GUI exits. The release install and its data are separate. Avoid opening the release app while using the dev profile if you want to keep their settings and models distinct.
 
@@ -69,7 +69,8 @@ Replace `Saxon` with `Saxon Dev` for development unless a row specifies otherwis
 | Daemon, CLI, Voz executables | `Contents/Helpers/Saxon Engine.app/Contents/MacOS/` inside the app |
 | Whisper/GGML and Swift compatibility dylibs | Engine `Contents/Frameworks/`; no dependency on the checkout at runtime |
 | Voz SDK static resources | Engine `Contents/Resources/*.bundle` |
-| Icons, GIFs and configuration template | Main app `Contents/Resources/` |
+| App icon | Main app and nested Engine app `Contents/Resources/AppIcon.icns` |
+| GIFs and configuration template | Main app `Contents/Resources/` |
 | User configuration | `~/Library/Application Support/Saxon/config.json` |
 | History database / retained recordings | `~/Library/Application Support/Saxon/history.db` and `audio/` |
 | Whisper / Voz models | `~/Library/Application Support/Saxon/models/` and `models/voz/` |
@@ -86,7 +87,7 @@ The app is self-contained except for system frameworks, downloaded models and th
 
 ## Models
 
-Choose Voz in Settings → Models, then explicitly download its model there. Whisper's model inventory remains separate. To download a Whisper model into the selected profile's configured model directory:
+Download Whisper models from Settings → Models using the button beside each missing model, then select and load the one you want. The download is saved into the model folder shown in the Storage section. Voz has its own download button under Local Engine. For command-line setup, the Whisper downloader is also available:
 
 ```sh
 PROFILE=release ./scripts/download-model.sh ggml-small.bin
@@ -106,7 +107,7 @@ security find-identity -v -p codesigning
 SAXON_SIGNING_IDENTITY='certificate name or SHA-1' make all
 ```
 
-Reinstall verifies both bundles and retains the existing executable files when their signed bundle hashes match. Its output identifies the engine that needs typing permission and reports whether that engine's designated requirement changed. It also unregisters the selected profile's packaged and raw Xcode build copies from LaunchServices before registering the installed bundle. This does not remove entries from macOS privacy settings or reset permissions. Build products remain on disk for incremental compilation; the `~/bin` CLI is a symlink into the installed engine, not a separate installation. Use `make PROFILE=release diagnose` (or `PROFILE=dev`) to see the actual paths and live permission result. Repeated identical reinstalls cannot repair a denied grant.
+Reinstall verifies both bundles and retains the existing executable files when their signed bundle hashes match. Its output identifies the engine that needs typing permission and reports whether that engine's designated requirement changed. It also unregisters the selected profile's packaged and intermediate GUI build copies from LaunchServices before registering the installed bundle. This does not remove entries from macOS privacy settings or reset permissions. Build products remain on disk for incremental compilation; the `~/bin` CLI is a symlink into the installed engine, not a separate installation. Use `make PROFILE=release diagnose` (or `PROFILE=dev`) to see the actual paths and live permission result. Repeated identical reinstalls cannot repair a denied grant.
 
 Moving from the old loose `saxdictationd` installation to the engine bundle, changing signing identities, or switching dev/release profiles can require one new grant. No script can transfer an old grant to new code. This machine had no valid code-signing identity during validation, so certificate-backed permission continuity remains untested. Apple's [code-signing requirements](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements) explain how code identity controls access to privacy-protected resources.
 
@@ -118,6 +119,8 @@ Moving from the old loose `saxdictationd` installation to the engine bundle, cha
 | Automation | Not required for dictation paste; both GUI and CLI ask the engine to post the paste shortcut |
 | Files and Folders / Full Disk Access | No blanket grant required for the default owned Library paths; custom protected paths can be denied by macOS |
 | Contacts, email, browsing history | No corresponding APIs or requested permissions; macOS's broad Accessibility description is not a list of Saxon features |
+
+On first launch, Saxon opens a setup guide that checks the Engine and walks through microphone access, the built-in microphone key, transcription readiness and text delivery. The keyboard step can test the microphone key press and release without starting a recording. Choose **Set Up Later** to close the guide; it will return on the next launch until **Finish Setup** is selected. Reopen it from General settings at any time.
 
 Voz processes audio received from the daemon; granting `vozd` Accessibility does not authorize daemon typing or paste shortcuts. The preserved caret/text-field tracking code is dormant in pointer mode and does not request access at launch. Without the grant, Copy to Clipboard still works; Paste When Done and Type as You Go need the grant. General settings opens the relevant privacy pane, then Saxon refreshes the permission status when you return.
 
@@ -134,6 +137,8 @@ Configuration migration v0→v1 keeps a byte-exact `config.pre-v1.json` backup, 
 Install stages and verifies the app before stopping anything. Recording, pending audio, inference/model loading and Voz downloads block installation or removal. An unresponsive daemon must be diagnosed before normal lifecycle commands will stop it. The installer replaces only its known executable paths, unregisters on removal, cleans known old launch-agent labels and loose binaries, and leaves unknown legacy files alone. An install failure restores the previous app/config/plist when present; a `.previous.app` left by an interrupted transaction is deliberately retained for inspection. Cleanup errors return failure even if the new bundle has already been installed.
 
 `make uninstall PROFILE=release` presents three separate choices: remove the application and helpers, delete user data, and delete downloaded models. By default it removes only the app and keeps the data and models. User data includes configuration, transcription history, saved recordings, preferences, caches and logs. Models are kept separately under `~/Library/Application Support/Saxon/models/`, so the data choice and model choice can be made independently. The app choice also removes the LaunchAgent and CLI link. The same options can be passed directly: `make uninstall PROFILE=release ARGS="--remove-app --delete-user-data --delete-models"`. For a one-step complete removal, `make purge PROFILE=release` requires typing `DELETE Saxon`; dev reset requires `DELETE Saxon Dev`. Noninteractive purge must supply that exact phrase through `CONFIRM`. Dev project data can also be selectively removed with `PROFILE=dev ./scripts/uninstall.sh`, which removes the `build/dev` app by default and prompts before deleting dev data/models. `make clean` affects build output only. A private runtime directory/lock may remain until reboot so concurrent lifecycle commands cannot acquire different locks. External/custom model and database paths and macOS TCC decisions are preserved.
+
+The app also provides **Settings → General → Uninstall Saxon…** at the bottom of the tab. Choose Standard or Complete, review the full path list, then confirm with the destructive button. Standard removes the app bundle and engine helpers, current and legacy LaunchAgents, the owned CLI link, Saxon's F5 rule and asset, LaunchServices registrations, cache, logs, saved window state and runtime files. It keeps the managed Application Support folder (configuration, history database, retained recordings, Whisper and Voz models) and both app preference domains. Complete removes those user data and preference locations too. The sheet lists the exact profile paths before deletion; external/custom model or history paths are preserved. Karabiner's unrelated rules, Karabiner itself and its virtual HID driver are preserved. Before editing its JSON, Saxon backs up both `~/.config/karabiner/karabiner.json` and its own asset beside each file. It asks `tccutil` to reset the app, engine and CLI permission entries where supported, then reports the result; macOS may retain grants, so check System Settings → Privacy & Security → Microphone, Accessibility / Device Control and Data Access, and Automation after uninstalling. The app never edits the TCC database directly.
 
 Diagnostics avoid API keys, config dumps, transcription text and audio. Daemon capture diagnostics include timing/device/health metadata. Logs rotate at workflow-managed startup above 10 MiB, retaining three previous files; rotation is not continuous during a long-running process. The configured cloud key remains in the private config file (mode 0600); migrating secrets to Keychain is outside this change.
 

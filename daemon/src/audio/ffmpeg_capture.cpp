@@ -301,7 +301,7 @@ private:
             sink = sink_;
             if (sink) received_samples_ = true;
         }
-        if (sink) sink(samples, count);
+        if (sink) sink(samples, count, 0);
         capture_changed_.notify_all();
     }
 

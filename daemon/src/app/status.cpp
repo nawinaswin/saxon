@@ -38,6 +38,11 @@ std::string Daemon::statusResponse() const {
     result += "\"recording\":" + std::string(recording.recording ? "true" : "false") + ",";
     result += "\"pending_recording\":" + std::string(recording.pending ? "true" : "false") + ",";
     result += "\"recorded_samples\":" + std::to_string(recording.sample_count);
+    {
+        std::lock_guard<std::mutex> lock(shortcut_event_mutex_);
+        result += ",\"shortcut_event\":\"" + jsonEscape(shortcut_event_) + "\"";
+        result += ",\"shortcut_event_ms\":" + std::to_string(shortcut_event_ms_);
+    }
     result += ",\"capture_diagnostics\":" + captureDiagnosticsJson(state_.audio_capture->diagnostics());
     // Whether cloud transcription will be used, so a client can explain why
     // dictation works without any local model loaded.

@@ -8,6 +8,7 @@ actor DaemonClient {
     private let profile: String
     private let autoStart: Bool
     private var daemonStartupAttemptActive = false
+    private var enginePaused = false
 
     init(socketPath: String? = nil, autoStart: Bool = false) {
         let profile = Bundle.main.object(forInfoDictionaryKey: "SaxonProfile") as? String
@@ -65,7 +66,7 @@ actor DaemonClient {
         do {
             return try await sendWithDeadline(request)
         } catch {
-            guard autoStart, request.command == "status",
+            guard autoStart, !enginePaused, request.command == "status",
                   let clientError = error as? DaemonClientError,
                   case .connectionFailed = clientError else {
                 throw error
@@ -94,6 +95,26 @@ actor DaemonClient {
             }
         }
         throw DaemonClientError.startupFailed(lastError)
+    }
+
+    func startEngineService() throws {
+        enginePaused = false
+        try startBundledDaemon()
+    }
+
+    func pauseEngineService() throws {
+        let label = profile == "dev" ? "com.saxon.dev.dictation" : "com.saxon.dictation"
+        let domain = "gui/\(getuid())"
+        guard runLaunchctl(["print", "\(domain)/\(label)"]).status == 0 else {
+            enginePaused = true
+            return
+        }
+        let result = runLaunchctl(["bootout", "\(domain)/\(label)"])
+        guard result.status == 0 else {
+            throw DaemonClientError.startupFailed(
+                result.output.isEmpty ? "launchd could not pause Saxon Engine." : result.output)
+        }
+        enginePaused = true
     }
 
     private func sendWithDeadline(_ request: IPCRequest) async throws -> IPCResponse {
@@ -565,7 +586,7 @@ enum KarabinerSetupManager {
         "\(profile == "dev" ? "Saxon Dev" : "Saxon"): F5 down starts, F5 up stops dictation"
     }
 
-    private static func command(action: String, profile: String) -> String {
+    static func command(action: String, profile: String) -> String {
         let cli: String
         if let configured = ProcessInfo.processInfo.environment["SAXON_KARABINER_CLI"], !configured.isEmpty {
             cli = configured
@@ -593,8 +614,8 @@ enum KarabinerSetupManager {
         let manipulator: [String: Any] = [
             "type": "basic",
             "from": ["key_code": "f5", "modifiers": ["optional": ["any"]]],
-            "to": [["shell_command": command(action: "start", profile: profile), "repeat": false]],
-            "to_after_key_up": [["shell_command": command(action: "stop", profile: profile)]]
+            "to": [["shell_command": command(action: "f5-down", profile: profile), "repeat": false]],
+            "to_after_key_up": [["shell_command": command(action: "f5-up", profile: profile)]]
         ]
         return [
             "title": "\(name): hold F5 to dictate",
@@ -618,8 +639,8 @@ enum KarabinerSetupManager {
                   let up = (manipulator["to_after_key_up"] as? [[String: Any]])?.first?["shell_command"] as? String else {
                 return false
             }
-            return down == command(action: "start", profile: profile)
-                && up == command(action: "stop", profile: profile)
+            return down == command(action: "f5-down", profile: profile)
+                && up == command(action: "f5-up", profile: profile)
         }
     }
 }

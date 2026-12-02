@@ -209,6 +209,14 @@ public:
 
     bool isRunning() const override { return running_.load(); }
 
+    std::chrono::steady_clock::time_point lastInputCallbackAt() const override {
+        const int64_t nanos = last_input_callback_ns_.load();
+        if (nanos <= 0) return {};
+        return std::chrono::steady_clock::time_point(
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::nanoseconds(nanos)));
+    }
+
     std::string lastError() const override {
         std::lock_guard<std::mutex> lock(error_mutex_);
         return error_;
@@ -311,10 +319,13 @@ private:
                      std::to_string(static_cast<long>(status)));
             return false;
         }
-        UInt32 quality = kAudioConverterQuality_Max;
+        // High quality is ample for speech. Mastering quality can make the
+        // realtime device callback do needless work and increases the chance
+        // of missing a hardware deadline on slower machines.
+        UInt32 quality = kAudioConverterQuality_High;
         AudioConverterSetProperty(converter_, kAudioConverterSampleRateConverterQuality,
                                   sizeof(quality), &quality);
-        UInt32 complexity = kAudioConverterSampleRateConverterComplexity_Mastering;
+        UInt32 complexity = kAudioConverterSampleRateConverterComplexity_Normal;
         AudioConverterSetProperty(converter_, kAudioConverterSampleRateConverterComplexity,
                                   sizeof(complexity), &complexity);
 
@@ -348,23 +359,37 @@ private:
         }
     }
 
-    static OSStatus ioProcTrunk(AudioObjectID device, const AudioTimeStamp* input_time,
+    static OSStatus ioProcTrunk(AudioObjectID device, const AudioTimeStamp* now,
                                 const AudioBufferList* input_data,
-                                const AudioTimeStamp* output_time, AudioBufferList* output_data,
-                                const AudioTimeStamp*, void* client_data) {
+                                const AudioTimeStamp* input_time, AudioBufferList* output_data,
+                                const AudioTimeStamp* output_time, void* client_data) {
         (void)device;
-        (void)input_time;
+        (void)now;
         (void)output_time;
         (void)output_data;
-        return static_cast<CoreAudioCapture*>(client_data)->handleInput(input_data);
+        return static_cast<CoreAudioCapture*>(client_data)->handleInput(input_time, input_data);
     }
 
-    OSStatus handleInput(const AudioBufferList* buffers) {
-        // Keep Mic Warm only needs the HAL stream open. Avoid running the
-        // high quality sample rate converter for audio that will be discarded.
-        if (!running_.load() || !process_samples_.load() || buffers == nullptr) return noErr;
+    OSStatus handleInput(const AudioTimeStamp* input_time, const AudioBufferList* buffers) {
+        if (!running_.load()) return noErr;
+        const auto callback_at = std::chrono::steady_clock::now().time_since_epoch();
+        last_input_callback_ns_.store(std::chrono::duration_cast<std::chrono::nanoseconds>(callback_at).count());
+        if (buffers == nullptr) return noErr;
+        // Warm mode keeps a small pre-roll window so the samples immediately
+        // after a key press can be preserved.
+        if (!process_samples_.load()) return noErr;
         CaptureSampleSink sink = sink_;
         if (!sink || converter_ == nullptr) return noErr;
+
+        uint64_t first_frame_time_ns = 0;
+        bool estimated_input_time = false;
+        if (input_time && (input_time->mFlags & kAudioTimeStampHostTimeValid)) {
+            first_frame_time_ns = AudioConvertHostTimeToNanos(input_time->mHostTime);
+        } else {
+            // Preserve a usable time base on devices that omit input host time.
+            first_frame_time_ns = AudioConvertHostTimeToNanos(AudioGetCurrentHostTime());
+            estimated_input_time = true;
+        }
 
         size_t frames = 0;
         if (interleaved_) {
@@ -379,12 +404,20 @@ private:
         }
         if (frames == 0) return noErr;
 
+        if (estimated_input_time && input_rate_ > 0) {
+            const uint64_t packet_duration_ns = static_cast<uint64_t>(frames) * 1'000'000'000ULL /
+                static_cast<uint64_t>(input_rate_);
+            first_frame_time_ns = first_frame_time_ns > packet_duration_ns
+                ? first_frame_time_ns - packet_duration_ns : 0;
+        }
+
         fill_.hardware = buffers;
         fill_.state.frames_total = frames;
         fill_.state.frames_cursor = 0;
 
         // The input is exhausted, but the converter can still hold a tail, so a
         // few extra passes are allowed to drain it.
+        size_t emitted_samples = 0;
         for (int guard = 0; guard < 36; ++guard) {
             AudioBufferList output_buffers = {};
             output_buffers.mNumberBuffers = 1;
@@ -397,7 +430,11 @@ private:
             OSStatus status = AudioConverterFillComplexBuffer(
                 converter_, supplyInput, &fill_, &capacity, &output_buffers, packet_description);
             if (capacity > 0) {
-                sink(reinterpret_cast<const int16_t*>(output_.data()), capacity);
+                const uint64_t output_offset_ns = static_cast<uint64_t>(emitted_samples) * 1'000'000'000ULL /
+                    static_cast<uint64_t>(std::max(target_rate_, 1));
+                sink(reinterpret_cast<const int16_t*>(output_.data()), capacity,
+                     first_frame_time_ns + output_offset_ns);
+                emitted_samples += capacity;
             }
             if (status != noErr && status != kAudioConverterErr_InvalidInputSize) {
                 setError("Microphone sample rate conversion failed: OSStatus " +
@@ -417,6 +454,7 @@ private:
     AudioConverterRef converter_ = nullptr;
     std::atomic<bool> running_{false};
     std::atomic<bool> process_samples_{true};
+    std::atomic<int64_t> last_input_callback_ns_{0};
 
     AudioStreamBasicDescription input_format_ = {};
     AudioStreamBasicDescription output_format_ = {};

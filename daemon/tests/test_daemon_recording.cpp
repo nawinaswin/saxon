@@ -30,6 +30,7 @@ bool block_inference = false;
 bool inference_entered = false;
 bool fail_inference = false;
 bool throw_inference = false;
+bool empty_inference = false;
 // Streaming knobs, so a test can decide whether a stream starts and what text it
 // hands over.
 bool allow_streaming = false;
@@ -95,7 +96,8 @@ TranscriptionResult WhisperEngine::transcribe(const int16_t* samples, size_t cou
     engine_changed.notify_all();
     engine_changed.wait(lock, [] { return !block_inference; });
     if (throw_inference) throw std::runtime_error("test engine exception");
-    return {"Test transcription", 1, language, !fail_inference, "test inference failure"};
+    return {empty_inference ? "" : "Test transcription", 1, language,
+            !fail_inference, "test inference failure"};
 }
 
 // Simulate cumulative live/final hypotheses while running the actual capture,
@@ -139,6 +141,7 @@ struct Fixture {
     saxon::Daemon daemon;
     Fixture(bool type_mode = false, int inactivity_timeout = 300) {
         fail_load = false;
+        empty_inference = false;
         allow_streaming = type_mode;
         fail_typing = fail_stream_decode = block_stream_decode = stream_entered = false;
         typed_text.clear();
@@ -226,6 +229,27 @@ void test_capture_without_model_and_retry() {
     assert(has(f.call("status"), "\"pending_recording\":false"));
     assert(has(f.call("list_history"), "Test transcription"));
     assert(has(f.call("transcribe_recording"), "no_pending_recording"));
+}
+
+void test_empty_transcription_keeps_audio_for_retry() {
+    Fixture f;
+    expectOk(f.load());
+    expectOk(f.call("start_recording"));
+    waitForAudio(f);
+    expectOk(f.call("stop_capture"));
+
+    empty_inference = true;
+    const auto empty = f.call("transcribe_recording");
+    empty_inference = false;
+    assert(has(empty, "\"ok\":false"));
+    assert(has(empty, "empty_transcription"));
+    assert(has(empty, "recording is kept in memory"));
+    assert(!has(f.call("list_history"), "Test transcription"));
+    assert(has(f.call("status"), "\"pending_recording\":true"));
+
+    expectOk(f.call("transcribe_recording"));
+    assert(has(f.call("status"), "\"pending_recording\":false"));
+    assert(has(f.call("list_history"), "Test transcription"));
 }
 
 void test_capture_diagnostics_survive_stop_and_discard() {
@@ -754,6 +778,33 @@ void test_short_f5_press_decodes_before_teardown() {
     assert(final_passes == 1 && typed_text == "hello world.");
 }
 
+void test_f5_events_are_visible_and_have_unique_timestamps() {
+    Fixture f(true);
+    expectOk(f.load());
+    const auto started = f.daemon.handleCommand(
+        R"({"command":"start_recording","params":{"shortcut_event":"f5_down"}})");
+    expectOk(started);
+    const auto downStatus = f.call("status");
+    const auto downTimestamp = std::stoll(saxon::getJsonValue(downStatus, "shortcut_event_ms"));
+    assert(has(downStatus, "\"shortcut_event\":\"f5_down\""));
+    assert(downTimestamp > 0);
+
+    const auto stopped = f.daemon.handleCommand(
+        R"({"command":"stop_recording","params":{"shortcut_event":"f5_up"}})");
+    assert(has(stopped, "audio_capture_failed")); // The event still reports a very short press.
+    const auto upStatus = f.call("status");
+    const auto upTimestamp = std::stoll(saxon::getJsonValue(upStatus, "shortcut_event_ms"));
+    assert(has(upStatus, "\"shortcut_event\":\"f5_up\""));
+    assert(upTimestamp > downTimestamp);
+
+    const auto repeatedRelease = f.daemon.handleCommand(
+        R"({"command":"stop_recording","params":{"shortcut_event":"f5_up"}})");
+    (void)repeatedRelease;
+    const auto repeatedStatus = f.call("status");
+    const auto repeatedTimestamp = std::stoll(saxon::getJsonValue(repeatedStatus, "shortcut_event_ms"));
+    assert(repeatedTimestamp > upTimestamp);
+}
+
 void test_stream_failure_preserves_audio_and_reports_error() {
     for (const bool decoder_failure : {false, true}) {
         Fixture f(true);
@@ -873,11 +924,13 @@ int main(int argc, char* argv[]) {
     executable = std::filesystem::canonical(argv[0]).string();
     test_stream_types_live_and_flushes_on_f5_release();
     test_short_f5_press_decodes_before_teardown();
+    test_f5_events_are_visible_and_have_unique_timestamps();
     test_stream_failure_preserves_audio_and_reports_error();
     test_status_and_capture_stop_do_not_wait_for_decoder();
     test_shutdown_joins_stream_before_unloading();
     test_slow_decoder_drains_backlog_with_overlap();
     test_capture_without_model_and_retry();
+    test_empty_transcription_keeps_audio_for_retry();
     test_capture_diagnostics_survive_stop_and_discard();
     test_capture_logs_only_transitions();
     test_capture_during_model_loading();

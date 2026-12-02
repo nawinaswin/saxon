@@ -2,6 +2,7 @@
 import json
 import socket
 import sys
+import time
 
 with open(sys.argv[2]) as source:
     fixtures = [json.loads(line) for line in source]
@@ -19,6 +20,8 @@ inactivity_timeout = 300
 fail_warm = False
 automatic_memory_management = True
 fail_memory_management = False
+shortcut_event = ""
+shortcut_event_ms = 0
 
 with socket.socket(socket.AF_UNIX) as server:
     server.bind(sys.argv[1])
@@ -42,6 +45,9 @@ with socket.socket(socket.AF_UNIX) as server:
             elif command == "test_allow_warm": fail_warm = False
             elif command == "test_fail_memory_management": fail_memory_management = True
             elif command == "test_allow_memory_management": fail_memory_management = False
+            elif command in ("test_f5_down", "test_f5_up"):
+                shortcut_event = "f5_down" if command == "test_f5_down" else "f5_up"
+                shortcut_event_ms = max(time.time_ns() // 1_000_000, shortcut_event_ms + 1)
             elif command == "set_automatic_memory_management":
                 if fail_memory_management:
                     response = {"ok": False, "error": "config_write_failed", "message": "Could not save memory management"}
@@ -62,10 +68,14 @@ with socket.socket(socket.AF_UNIX) as server:
                 response["inactivity_timeout_seconds"] = inactivity_timeout
             elif command == "status":
                 response = {"ok": True, "state": activity, "recording": activity == "recording",
-                            "model_state": "inference" if activity == "recording" else ("idle" if loaded else "unloaded"),
+                            # The cursor overlay distinguishes ordinary recording
+                            # from streamed model inference; this fixture models
+                            # a recording with the model idle.
+                            "model_state": "idle" if loaded else "unloaded",
                             "warm": warm, "inactivity_timeout_seconds": inactivity_timeout,
                             "automatic_memory_management": automatic_memory_management,
                             "stream_error": stream_error, "output_mode": mode,
+                            "shortcut_event": shortcut_event, "shortcut_event_ms": shortcut_event_ms,
                             "injection_available": granted}
                 if bad_status: response["output_mode"] = 42
             elif command == "list_models":

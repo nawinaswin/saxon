@@ -29,7 +29,7 @@ class RecordingSession {
 public:
     explicit RecordingSession(AudioCapture& capture) : capture_(capture) {}
 
-    RecordingOperation start();
+    RecordingOperation start(uint64_t key_down_timestamp_ns = 0);
     RecordingOperation stop();
     RecordingOperation discard();
     RecordingStatus status() const;

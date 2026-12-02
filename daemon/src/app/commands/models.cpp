@@ -482,6 +482,21 @@ std::optional<std::string> Daemon::handleModelsCommand(
         return okResponse("\"voz\":" + vozStatusJson() +
                               ",\"message\":\"The Voz model is downloaded\"");
     }
+
+    if (command == "voz_delete") {
+        std::unique_lock<std::mutex> operation(model_operation_mutex_, std::try_to_lock);
+        auto recording = state_.session->status();
+        if (!operation.owns_lock() || recording.recording || recording.transcribing ||
+            state_.session->isStreaming()) {
+            return errorResponse("model_busy", "Wait until dictation finishes before deleting Voz");
+        }
+        std::string error;
+        if (!state_.voz->deleteModel(&error)) {
+            return errorResponse("voz_delete_failed", error);
+        }
+        return okResponse("\"voz\":" + vozStatusJson() +
+                          ",\"message\":\"The Voz model was deleted\"");
+    }
     return std::nullopt;
 }
 

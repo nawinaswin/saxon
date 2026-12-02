@@ -20,6 +20,7 @@ class TranscriptionStore;
 class CloudTranscriber;
 class WhisperBackend;
 class VozEngine;
+class MicrophoneKeyMonitor;
 
 struct DaemonState {
     DaemonConfig* config = nullptr;
@@ -114,12 +115,16 @@ private:
     std::mutex model_operation_mutex_;
     std::mutex recording_operation_mutex_;
     mutable std::mutex config_mutex_;
+    mutable std::mutex shortcut_event_mutex_;
+    std::string shortcut_event_;
+    int64_t shortcut_event_ms_ = 0;
     std::mutex capture_log_mutex_;
     uint64_t logged_capture_session_ = 0;
     std::string logged_capture_health_;
     bool logged_first_audio_ = false;
     bool logged_capture_finished_ = false;
     std::unique_ptr<IpcServer> ipc_server_;
+    std::unique_ptr<MicrophoneKeyMonitor> microphone_key_monitor_;
     DaemonState state_;
 };
 

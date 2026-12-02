@@ -4,6 +4,7 @@
 #include "output/typing_queue.h"
 #include "session/recording_session.h"
 #include <atomic>
+#include <cstdint>
 
 namespace saxon {
 
@@ -15,7 +16,9 @@ public:
     explicit DictationSession(AudioCapture& capture);
     ~DictationSession();
 
-    RecordingOperation start() { return recording_.start(); }
+    RecordingOperation start(uint64_t key_down_timestamp_ns = 0) {
+        return recording_.start(key_down_timestamp_ns);
+    }
     RecordingOperation stop();
     RecordingOperation discard() { return recording_.discard(); }
     RecordingStatus status() const { return recording_.status(); }

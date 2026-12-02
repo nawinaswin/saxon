@@ -1,9 +1,11 @@
 import SwiftUI
 import AVFoundation
+import AppKit
 
 @MainActor
 class AppState: ObservableObject {
     @Published var daemonState: DaemonState = .stopped
+    @Published var isEnginePaused = false
 
     private let cursorOverlayManager = CursorOverlayManager.shared
     @Published var cursorAnimationEnabled: Bool {
@@ -17,6 +19,12 @@ class AppState: ObservableObject {
         didSet {
             preferences.set(menuBarAnimationEnabled, forKey: "menuBarAnimationEnabled")
             AnimatedMenuBarIcon.shared.setAnimationEnabled(menuBarAnimationEnabled)
+        }
+    }
+    @Published var showDarkDockIconWhileSettingsOpen: Bool {
+        didSet {
+            preferences.set(showDarkDockIconWhileSettingsOpen, forKey: Self.darkDockIconPreferenceKey)
+            synchronizeDockIcon()
         }
     }
     @Published var pasteAfterCopy: Bool {
@@ -45,8 +53,11 @@ class AppState: ObservableObject {
     @Published var retention: RetentionPolicy?
     @Published var playingEntryID: Int64?
     @Published var availableModels: [DaemonModelInfo] = []
+    @Published var isShowingFallbackModelCatalog = false
     @Published var modelStorage: ModelStorage?
     @Published var modelInventoryError: String?
+    @Published var downloadingWhisperModel: String?
+    @Published var whisperDownloadError: String?
     @Published var isRefreshingModels = false
     private var modelsRefreshInProgress = false
     @Published var audioDevices: [AudioInputDevice] = []
@@ -54,6 +65,17 @@ class AppState: ObservableObject {
     @Published var karabinerSetupStatus: KarabinerSetupStatus?
     @Published var karabinerSetupError: String?
     @Published var isInstallingKarabinerRule = false
+    @Published var lastShortcutEvent: String?
+    @Published var lastShortcutEventAt: Date?
+    @Published var shortcutFeedback: String?
+    @Published var microphoneKeyShortcutEnabled: Bool
+    @Published var microphoneKeyShortcutActive = false
+    @Published var microphoneKeyShortcutNeedsPermission = false
+    @Published var microphoneKeyShortcutError: String?
+    @Published var microphoneKeyShortcutAccessMessage: String?
+    @Published var isTestingMicrophoneKeyShortcut = false
+    @Published var microphoneKeyShortcutTestPassed = false
+    @Published var microphoneKeyShortcutTestMessage: String?
     @Published var microphoneAuthorization = "unknown"
     @Published var keepMicWarm = false
     @Published var micWarmActive = false
@@ -83,6 +105,7 @@ class AppState: ObservableObject {
     // Kept apart from outputModeSettings so a `get_input_injection` reply can
     // refresh the permission without also claiming to know the mode.
     @Published var injectionStatus: InjectionStatus?
+    @Published var deviceControlRefreshMessage: String?
     // The local engine choice: "whisper" or "voz". Read from the daemon
     // rather than cached, for the same reason the cloud settings are.
     @Published var transcriptionEngine = "whisper"
@@ -90,15 +113,39 @@ class AppState: ObservableObject {
     @Published var vozStatus: VozStatus?
     @Published var isChangingEngine = false
     @Published var isDownloadingVoz = false
+    @Published var isDeletingVoz = false
     @Published var vozDownloadElapsed: TimeInterval = 0
     @Published var connectionError: String?
     @Published var operationError: String?
+    @Published var engineServiceError: String?
     @Published var isLoadingModel = false
     @Published var isUnloadingModel = false
     @Published var modelLoadElapsed: TimeInterval = 0
     @Published var modelOperationComplete: String?
 
-    var modelIsBusy: Bool { isLoadingModel || modelState.isChanging || vozStatus?.loading == true || isChangingWarmMode }
+    var microphoneKeyShortcutDiagnostics: String {
+        guard let status = injectionStatus else { return "Waiting for Saxon Engine permission status." }
+        let device = status.device_control
+        let tapState = device?.listener_active == true ? "Active" :
+            device?.listener_starting == true ? "Starting" : "Inactive"
+        return [
+            "Engine: \(status.permissionApplicationURL?.path ?? status.executable_path ?? "unknown")",
+            "Device Control check (Core Graphics): \(device?.permission_granted == true ? "granted" : "not granted")",
+            "Text event check (IOHID): \(status.authorization ?? "unknown")",
+            "Core Graphics event-post check: \(status.event_posting_preflight == true ? "granted" : "not granted")",
+            "Accessibility trust check: \(status.accessibility_trusted == true ? "trusted" : "not trusted")",
+            "Microphone-key tap: \(tapState)",
+            "Tap detail: \(device?.listener_error ?? "none")",
+            "Keyboard events received: \(device?.keyboard_events ?? 0)",
+            "Microphone-key events received: \(device?.microphone_key_events ?? 0)",
+            "Last event: \(device?.last_event_type ?? "none"), key code \(device?.last_key_code ?? -1)"
+        ].joined(separator: "\n")
+    }
+
+    var modelIsBusy: Bool {
+        isLoadingModel || modelState.isChanging || vozStatus?.loading == true ||
+        isChangingWarmMode || downloadingWhisperModel != nil || isDeletingVoz
+    }
     var isModelLoading: Bool {
         (isLoadingModel && !isUnloadingModel) || modelState == .loading || vozStatus?.loading == true
     }
@@ -150,7 +197,7 @@ class AppState: ObservableObject {
     var usesVoz: Bool { transcriptionEngine == "voz" && !cloudTranscriptionReady }
 
     var hasTranscriptionModel: Bool {
-        cloudTranscriptionReady || (usesVoz ? vozStatus?.available == true :
+        cloudTranscriptionReady || (usesVoz ? vozStatus?.downloaded == true :
             (modelState.canTranscribe || !selectedModel.isEmpty))
     }
 
@@ -159,7 +206,7 @@ class AppState: ObservableObject {
     var modelIsSelectedButNotLoaded: Bool {
         guard !cloudTranscriptionReady else { return false }
         if usesVoz {
-            return vozStatus?.available == true && vozStatus?.loaded != true && vozStatus?.loading != true
+            return vozStatus?.downloaded == true && vozStatus?.loaded != true && vozStatus?.loading != true
         }
         return !selectedModel.isEmpty && !modelState.isResident && !modelState.isChanging
     }
@@ -169,6 +216,7 @@ class AppState: ObservableObject {
         guard daemonState == .ready else { return daemonState.displayName }
         if usesVoz {
             guard vozStatus?.available == true else { return "Voz Unavailable" }
+            guard vozStatus?.downloaded == true else { return "Model Not Downloaded" }
             return modelIsSelectedButNotLoaded ? "Model Not Loaded" : "Ready"
         }
         // Cloud transcription standing in for a local model counts as ready,
@@ -234,11 +282,24 @@ class AppState: ObservableObject {
     private let copyTranscription: (String) -> Bool
     private var stateRevision = 0
     private var operationErrorCode: String?
+    private var shortcutFeedbackTask: Task<Void, Never>?
+    private var lastShortcutEventTimestamp: Int64?
+    private var appActivationObserver: NSObjectProtocol?
+    private var microphoneKeyShortcutTestTask: Task<Void, Never>?
+    private var microphonePermissionRequestPending = false
+    private weak var microphonePermissionReturnWindow: NSWindow?
+    private var microphonePermissionFocusTask: Task<Void, Never>?
+    private var settingsWindowIsOpen = false
+    private var originalApplicationIcon: NSImage?
+    private var darkApplicationIcon: NSImage?
+    private var isInitializingDefaultInputDevice = false
     private var isConnecting = false
     private var injectionSettingsOpenedAt: Date?
     private var returnedFromInjectionSettings = false
+    private var isRefreshingDeviceControlAccess = false
 
     init(client: DaemonClient = .shared, startPolling: Bool = true,
+         startMicrophoneKeyShortcut: Bool = false,
          preferences: UserDefaults = .standard,
          copyTranscription: @escaping (String) -> Bool = { text in
              NSPasteboard.general.clearContents()
@@ -249,13 +310,33 @@ class AppState: ObservableObject {
         self.copyTranscription = copyTranscription
         cursorAnimationEnabled = preferences.object(forKey: "cursorAnimationEnabled") as? Bool ?? true
         menuBarAnimationEnabled = preferences.object(forKey: "menuBarAnimationEnabled") as? Bool ?? true
+        showDarkDockIconWhileSettingsOpen = preferences.object(forKey: Self.darkDockIconPreferenceKey) as? Bool ?? false
         pasteAfterCopy = preferences.object(forKey: Self.pasteAfterCopyPreferenceKey) as? Bool ?? true
+        microphoneKeyShortcutEnabled = preferences.object(forKey: Self.microphoneKeyShortcutPreferenceKey) as? Bool ?? true
         cursorOverlayManager.setEnabled(cursorAnimationEnabled)
         AnimatedMenuBarIcon.shared.setAnimationEnabled(menuBarAnimationEnabled)
         // The daemon's copy is authoritative, but painting the last known
         // selection immediately means the popover never opens claiming no model
         // was ever picked.
         selectedModel = preferences.string(forKey: Self.selectedModelCacheKey) ?? ""
+        if startMicrophoneKeyShortcut {
+            appActivationObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    await self?.handleAppActivation()
+                }
+            }
+            Task { [weak self] in
+                guard let self else { return }
+                _ = await self.sendOperation(.setMicrophoneKeyEnabled(enabled: self.microphoneKeyShortcutEnabled))
+                await self.loadOutputMode()
+                self.refreshMicrophoneKeyShortcut()
+            }
+            refreshMicrophoneKeyShortcut()
+        }
         if startPolling {
             Task { await connect() }
             startStatusPolling()
@@ -265,12 +346,20 @@ class AppState: ObservableObject {
 
     private static let selectedModelCacheKey = "selectedModel"
     private static let pasteAfterCopyPreferenceKey = "pasteAfterCopy"
+    private static let microphoneKeyShortcutPreferenceKey = "microphoneKeyShortcutEnabled"
+    private static let darkDockIconPreferenceKey = "showDarkDockIconWhileSettingsOpen"
+    private static let inputDeviceDefaultInitializedKey = "inputDeviceDefaultInitialized"
 
     func connect() async {
+        if isEnginePaused {
+            await refreshLaunchAgentSetupStatus()
+            return
+        }
         guard !isConnecting else { return }
         isConnecting = true
         defer { isConnecting = false }
         _ = await refreshStatus()
+        await initializeDefaultInputDeviceIfNeeded()
         // These independent replies can still work if another status field is
         // unsupported. Do not hide the catalog behind a status decoding failure.
         await loadModels()
@@ -303,14 +392,172 @@ class AppState: ObservableObject {
         }
     }
 
-    func startRecording() async {
+    func setMicrophoneKeyShortcutEnabled(_ enabled: Bool) {
+        guard microphoneKeyShortcutEnabled != enabled else { return }
+        microphoneKeyShortcutEnabled = enabled
+        preferences.set(enabled, forKey: Self.microphoneKeyShortcutPreferenceKey)
+        if enabled {
+            requestMicrophoneKeyShortcutAccess()
+        } else {
+            stopMicrophoneKeyShortcutTest()
+            Task { [weak self] in
+                guard let self else { return }
+                let response = await self.sendOperation(.setMicrophoneKeyEnabled(enabled: false))
+                if let injection = response?.injection { self.updateInjectionStatus(injection) }
+            }
+            microphoneKeyShortcutActive = false
+            microphoneKeyShortcutNeedsPermission = false
+            microphoneKeyShortcutError = nil
+            microphoneKeyShortcutAccessMessage = nil
+        }
+    }
+
+    func requestMicrophoneKeyShortcutAccess() {
+        guard microphoneKeyShortcutEnabled else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            if let response = await self.sendOperation(.setMicrophoneKeyEnabled(enabled: true)),
+               let injection = response.injection {
+                self.updateInjectionStatus(injection)
+            }
+            await self.requestInputInjection()
+            self.refreshMicrophoneKeyShortcut()
+            if self.microphoneKeyShortcutActive {
+                self.microphoneKeyShortcutAccessMessage = nil
+            } else if let device = self.injectionStatus?.device_control,
+                      device.permission_granted, device.listener_starting == true {
+                self.microphoneKeyShortcutAccessMessage = "Device Control Access is granted. Saxon Engine is starting the microphone-key tap."
+            } else if let device = self.injectionStatus?.device_control,
+                      device.permission_granted, let detail = device.listener_error, !detail.isEmpty {
+                self.microphoneKeyShortcutAccessMessage = "Device Control Access is granted, but Saxon Engine reported a tap startup error. See Device Control diagnostics."
+            } else if self.injectionStatus?.device_control?.permission_granted == true {
+                self.microphoneKeyShortcutAccessMessage = "Device Control Access is granted. Waiting for Saxon Engine to report the microphone-key tap status."
+            } else if self.injectionStatus?.device_control?.permission_granted == false {
+                self.openMicrophoneKeyShortcutSettings()
+            } else {
+                self.microphoneKeyShortcutAccessMessage = "Waiting for Saxon Engine to return Device Control status."
+            }
+        }
+    }
+
+    func openMicrophoneKeyShortcutSettings() {
+        guard SaxonPrivacySettings.openKeyboardAccessSettings() else {
+            microphoneKeyShortcutAccessMessage = "Could not open Device Control Access settings. Open System Settings → Privacy & Security → \(SaxonPrivacySettings.keyboardControlPermissionName), then enable Saxon Engine."
+            return
+        }
+        injectionSettingsOpenedAt = Date()
+        returnedFromInjectionSettings = false
+        microphoneKeyShortcutAccessMessage = "Enable Saxon Engine under \(SaxonPrivacySettings.keyboardControlPermissionName). The Engine uses this Device Control Access grant for both microphone-key suppression and text output."
+    }
+
+    func retryMicrophoneKeyListener() {
+        guard microphoneKeyShortcutEnabled else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            if let response = await self.sendOperation(.setMicrophoneKeyEnabled(enabled: true)),
+               let injection = response.injection {
+                self.updateInjectionStatus(injection)
+            }
+            await self.loadOutputMode()
+            self.refreshMicrophoneKeyShortcut()
+        }
+    }
+
+    func startMicrophoneKeyShortcutTest() {
+        guard microphoneKeyShortcutEnabled, microphoneKeyShortcutActive else { return }
+        microphoneKeyShortcutTestTask?.cancel()
+        microphoneKeyShortcutTestPassed = false
+        microphoneKeyShortcutTestMessage = "Press and release the microphone icon key within 20 seconds. Fn+Microphone (F5) is a different key."
+        isTestingMicrophoneKeyShortcut = true
+        Task { [weak self] in
+            guard let self else { return }
+            if let response = await self.sendOperation(.beginMicrophoneKeyTest),
+               let injection = response.injection {
+                self.updateInjectionStatus(injection)
+                self.refreshMicrophoneKeyShortcut()
+            }
+        }
+        microphoneKeyShortcutTestTask = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: 20_000_000_000) }
+            catch { return }
+            guard let self, self.isTestingMicrophoneKeyShortcut else { return }
+            _ = await self.sendOperation(.stopMicrophoneKeyTest)
+            self.isTestingMicrophoneKeyShortcut = false
+            self.microphoneKeyShortcutTestMessage = "No microphone-key event reached Saxon Engine. Check Device Control Access, then test the microphone icon key itself."
+        }
+    }
+
+    func stopMicrophoneKeyShortcutTest() {
+        microphoneKeyShortcutTestTask?.cancel()
+        microphoneKeyShortcutTestTask = nil
+        isTestingMicrophoneKeyShortcut = false
+        Task { [weak self] in
+            guard let self else { return }
+            if let response = await self.sendOperation(.stopMicrophoneKeyTest),
+               let injection = response.injection {
+                self.updateInjectionStatus(injection)
+            }
+        }
+    }
+
+    func refreshMicrophoneKeyShortcut() {
+        if isEnginePaused {
+            microphoneKeyShortcutActive = false
+            microphoneKeyShortcutNeedsPermission = false
+            microphoneKeyShortcutError = nil
+            return
+        }
+        guard microphoneKeyShortcutEnabled else {
+            microphoneKeyShortcutActive = false
+            microphoneKeyShortcutNeedsPermission = false
+            microphoneKeyShortcutError = nil
+            return
+        }
+        let device = injectionStatus?.device_control
+        microphoneKeyShortcutActive = device?.listener_active == true
+        microphoneKeyShortcutNeedsPermission = device?.permission_granted == false
+        if microphoneKeyShortcutActive {
+            microphoneKeyShortcutError = nil
+            microphoneKeyShortcutAccessMessage = nil
+        } else if device?.listener_starting == true {
+            microphoneKeyShortcutError = nil
+            microphoneKeyShortcutAccessMessage = "Saxon Engine is starting the microphone-key listener…"
+        } else if microphoneKeyShortcutNeedsPermission {
+            microphoneKeyShortcutError = nil
+        } else if let detail = device?.listener_error, !detail.isEmpty {
+            microphoneKeyShortcutError = "The microphone-key tap is unavailable. See Device Control diagnostics for details."
+        } else {
+            microphoneKeyShortcutError = nil
+        }
+        if device?.test_passed == true {
+            let newlyPassed = !microphoneKeyShortcutTestPassed
+            microphoneKeyShortcutTestPassed = true
+            microphoneKeyShortcutTestMessage = "Saxon Engine received the microphone-key press and release. Device Control Access is working."
+            isTestingMicrophoneKeyShortcut = false
+            microphoneKeyShortcutTestTask?.cancel()
+            microphoneKeyShortcutTestTask = nil
+            if newlyPassed {
+                Task { [weak self] in
+                    guard let self else { return }
+                    let response = await self.sendOperation(.stopMicrophoneKeyTest)
+                    if let injection = response?.injection { self.updateInjectionStatus(injection) }
+                }
+            }
+        } else if device?.testing == true {
+            isTestingMicrophoneKeyShortcut = true
+            microphoneKeyShortcutTestMessage = "Listening for the microphone key. Press and release it to verify access."
+        }
+    }
+
+    func startRecording(keyDownTimestampNanoseconds: UInt64? = nil) async {
         guard !isChangingRecording, !isRecording, !hasPendingRecording else { return }
         isChangingRecording = true
         defer {
             isChangingRecording = false
             synchronizeCursorOverlay()
         }
-        if let response = await sendOperation(.startRecording) {
+        let command: DaemonCommand = keyDownTimestampNanoseconds.map(DaemonCommand.startRecordingAt) ?? .startRecording
+        if let response = await sendOperation(command) {
             updateState(from: response)
             isRecording = true
             daemonState = .recording
@@ -549,15 +796,36 @@ class AppState: ObservableObject {
 
     // The list is re-read every time the Audio tab is opened, so a microphone
     // plugged in after launch appears without restarting the app.
-    func loadAudioDevices() async {
+    @discardableResult
+    func loadAudioDevices() async -> Bool {
         do {
             let response = try await client.send(.listAudioDevices)
-            guard response.ok else { return }
+            guard response.ok else { return false }
             if let devices = response.audio_devices { audioDevices = devices }
             if let current = response.input_device { inputDevice = current }
+            return response.audio_devices != nil
         } catch {
             connectionError = error.localizedDescription
+            return false
         }
+    }
+
+    private func initializeDefaultInputDeviceIfNeeded() async {
+        guard !preferences.bool(forKey: Self.inputDeviceDefaultInitializedKey),
+              !isInitializingDefaultInputDevice else { return }
+        isInitializingDefaultInputDevice = true
+        defer { isInitializingDefaultInputDevice = false }
+        guard await loadAudioDevices() else { return }
+
+        // Preserve explicit microphone selections. If this profile was still
+        // following macOS's default, pin the built-in input once so connecting
+        // headphones or another USB microphone cannot silently change Saxon's
+        // default recording source.
+        if inputDevice.isEmpty, let builtIn = audioDevices.first(where: \.isBuiltIn) {
+            await setInputDevice(builtIn.id)
+            guard inputDevice == builtIn.id else { return }
+        }
+        preferences.set(true, forKey: Self.inputDeviceDefaultInitializedKey)
     }
 
     func setInputDevice(_ id: String) async {
@@ -573,11 +841,78 @@ class AppState: ObservableObject {
 
     func requestMicrophoneAccess() async {
         guard microphoneAuthorization == "not_determined" else { return }
-        guard let response = await sendOperation(.requestMicrophoneAccess) else { return }
+        microphonePermissionReturnWindow = NSApp.keyWindow
+        microphonePermissionRequestPending = true
+        guard let response = await sendOperation(.requestMicrophoneAccess) else {
+            microphonePermissionRequestPending = false
+            microphonePermissionReturnWindow = nil
+            return
+        }
         if let status = response.microphone_authorization {
-            microphoneAuthorization = status
+            updateMicrophoneAuthorization(status)
         }
         _ = await refreshStatus()
+    }
+
+    private func updateMicrophoneAuthorization(_ status: String) {
+        let previous = microphoneAuthorization
+        microphoneAuthorization = status
+        guard microphonePermissionRequestPending,
+              previous == "not_determined", status != "not_determined" else { return }
+
+        // The AVFoundation prompt is owned by Saxon Engine, a background-only
+        // helper. macOS can leave the menu-bar app's Settings/Setup window
+        // behind after the prompt closes, so return focus to the window that
+        // initiated the request once TCC reports its decision.
+        microphonePermissionFocusTask?.cancel()
+        let targetWindow = microphonePermissionReturnWindow
+        microphonePermissionFocusTask = Task { [weak self, weak targetWindow] in
+            do { try await Task.sleep(nanoseconds: 350_000_000) }
+            catch { return }
+            guard let self else { return }
+            self.microphonePermissionRequestPending = false
+            self.microphonePermissionReturnWindow = nil
+            guard let targetWindow, targetWindow.isVisible else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            targetWindow.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    func setSettingsWindowOpen(_ isOpen: Bool) {
+        settingsWindowIsOpen = isOpen
+        synchronizeDockIcon()
+    }
+
+    private func synchronizeDockIcon() {
+        let shouldShowDarkDockIcon = showDarkDockIconWhileSettingsOpen && settingsWindowIsOpen
+        if shouldShowDarkDockIcon {
+            if originalApplicationIcon == nil { originalApplicationIcon = NSApp.applicationIconImage }
+            if darkApplicationIcon == nil, let originalApplicationIcon {
+                darkApplicationIcon = Self.darkDockIcon(from: originalApplicationIcon)
+            }
+            _ = NSApp.setActivationPolicy(.regular)
+            if let darkApplicationIcon { NSApp.applicationIconImage = darkApplicationIcon }
+        } else {
+            if let originalApplicationIcon { NSApp.applicationIconImage = originalApplicationIcon }
+            _ = NSApp.setActivationPolicy(.accessory)
+        }
+    }
+
+    private static func darkDockIcon(from source: NSImage) -> NSImage {
+        let size = source.size
+        let image = NSImage(size: size)
+        image.lockFocus()
+        let rect = NSRect(origin: .zero, size: size)
+        source.draw(in: rect, from: NSRect(origin: .zero, size: size), operation: .copy, fraction: 1)
+        let context = NSGraphicsContext.current
+        let previousOperation = context?.compositingOperation
+        context?.compositingOperation = .sourceOver
+        NSColor(calibratedWhite: 0, alpha: 0.55).set()
+        rect.fill()
+        if let previousOperation { context?.compositingOperation = previousOperation }
+        image.unlockFocus()
+        image.isTemplate = false
+        return image
     }
 
     func setKeepMicWarm(_ enabled: Bool) async {
@@ -595,8 +930,25 @@ class AppState: ObservableObject {
         }
     }
 
+    /// Keep the daemon's explicit permission request available to call sites
+    /// that need the native prompt, but never present it after access is known
+    /// to be granted.
+    func requestInputInjection() async {
+        if injectionStatus?.device_control?.permission_granted != true {
+            _ = await loadOutputMode()
+        }
+        guard injectionStatus?.device_control?.permission_granted != true,
+              !isRecording, !hasPendingRecording, !transcriptionIsBusy else { return }
+        guard let response = await sendOperation(.requestInputInjection) else { return }
+        if let injection = response.injection {
+            updateInjectionStatus(injection)
+        } else {
+            _ = await loadOutputMode()
+        }
+    }
+
     func openInjectionPermissionSettings() {
-        if SaxonPrivacySettings.open("Privacy_Accessibility") {
+        if SaxonPrivacySettings.openKeyboardAccessSettings() {
             injectionSettingsOpenedAt = Date()
             returnedFromInjectionSettings = false
         }
@@ -608,6 +960,21 @@ class AppState: ObservableObject {
     func markReturnedFromInjectionSettings() {
         guard injectionSettingsOpenedAt != nil else { return }
         returnedFromInjectionSettings = true
+    }
+
+    private func handleAppActivation() async {
+        markReturnedFromInjectionSettings()
+        if let openedAt = injectionSettingsOpenedAt {
+            let remaining = 1 - Date().timeIntervalSince(openedAt)
+            if remaining > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+            }
+            await refreshInjectionPermissionAfterSettings()
+        }
+        if injectionSettingsOpenedAt == nil {
+            await loadOutputMode()
+        }
+        refreshMicrophoneKeyShortcut()
     }
 
     /// TCC can leave a background process with a cached denial after its
@@ -625,25 +992,128 @@ class AppState: ObservableObject {
 
         injectionSettingsOpenedAt = nil
         returnedFromInjectionSettings = false
-        await loadOutputMode()
-        guard injectionStatus?.available != true else { return }
+        await restartEngineAndRefreshDeviceControlAccess()
+    }
 
-        // Retain a non-warm Whisper model across the permission refresh. Other
-        // engines either restore from warm mode or load on the next dictation.
-        let modelToRestore = transcriptionEngine == "whisper" && modelState.isResident
-            ? loadedModel : nil
-        await restartDaemon()
-        if let modelToRestore, !modelToRestore.isEmpty {
-            await loadModel(modelToRestore)
+    /// TCC authorization belongs to the Saxon Engine process. Recreate that
+    /// process after a Device Control change so it rechecks the current grant.
+    func restartEngineAndRefreshDeviceControlAccess() async {
+        guard !isRefreshingDeviceControlAccess else { return }
+        guard !isRecording, !hasPendingRecording, !isChangingRecording,
+              !transcriptionIsBusy, !isDownloadingVoz, !modelIsBusy,
+              !isChangingEngine, !isChangingOutputMode, !isSavingCloud,
+              !isTestingCloud, !isChangingInputDevice,
+              !isSavingAutomaticMemoryManagement, !isSavingInactivityTimeout else {
+            deviceControlRefreshMessage = "Finish the current audio or model operation before restarting Saxon Engine."
+            return
         }
+
+        isRefreshingDeviceControlAccess = true
+        defer { isRefreshingDeviceControlAccess = false }
+        deviceControlRefreshMessage = "Restarting Saxon Engine to refresh Device Control Access…"
+        await restartDaemonForPermissionRefresh()
         await loadOutputMode()
+        let engineIsConnected: Bool
+        switch daemonState {
+        case .ready, .recording, .transcribing, .loading, .unloading:
+            engineIsConnected = true
+        case .stopped, .starting, .error:
+            engineIsConnected = false
+        }
+        if !engineIsConnected {
+            deviceControlRefreshMessage = "Saxon Engine could not reconnect. Start it from General settings and try again."
+        } else if injectionStatus?.device_control?.listener_active == true {
+            deviceControlRefreshMessage = "Device Control Access is granted and the microphone-key tap is active."
+        } else if injectionStatus?.device_control?.permission_granted == true {
+            deviceControlRefreshMessage = "Device Control Access is granted, but the microphone-key tap is not active. See Device Control diagnostics."
+        } else {
+            deviceControlRefreshMessage = "Saxon Engine restarted, but its Device Control permission check is still denied. Review the Engine entry in Privacy & Security."
+        }
+        refreshMicrophoneKeyShortcut()
     }
 
     func deleteModel(_ name: String) async {
         guard !modelIsBusy, !transcriptionIsBusy else { return }
+        if selectedModel == name {
+            guard await sendOperation(.selectModel(name: "")) != nil else { return }
+            cacheSelectedModel("")
+        }
         if await sendOperation(.deleteModel(name: name)) != nil {
             showModelConfirmation("\(name) deleted from disk")
             await loadModels()
+        }
+    }
+
+    func downloadWhisperModel(_ model: DaemonModelInfo) async {
+        guard !model.available, downloadingWhisperModel == nil,
+              !modelIsBusy, !isChangingEngine, !isRecording, !transcriptionIsBusy,
+              !isDownloadingVoz else { return }
+        guard let modelStorage else {
+            whisperDownloadError = "Model storage is not ready yet. Refresh the model list and try again."
+            return
+        }
+
+        // Model paths come from the daemon's catalog, but only simple GGML
+        // filenames are valid for the official Whisper.cpp download endpoint.
+        let filename = model.path
+        guard filename == URL(fileURLWithPath: filename).lastPathComponent,
+              filename.hasPrefix("ggml-"), filename.hasSuffix(".bin"),
+              let source = URL(string:
+                "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/\(filename)") else {
+            whisperDownloadError = "This model does not have a supported download source."
+            return
+        }
+
+        downloadingWhisperModel = model.name
+        whisperDownloadError = nil
+        defer { downloadingWhisperModel = nil }
+
+        let directory = URL(fileURLWithPath: modelStorage.model_dir, isDirectory: true)
+        let destination = directory.appendingPathComponent(filename, isDirectory: false)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            guard !FileManager.default.fileExists(atPath: destination.path) else {
+                throw WhisperModelDownloadError.alreadyExists
+            }
+
+            let (temporary, response) = try await URLSession.shared.download(from: source)
+            defer { try? FileManager.default.removeItem(at: temporary) }
+            guard let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode) else {
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                throw WhisperModelDownloadError.httpStatus(status)
+            }
+            let attributes = try FileManager.default.attributesOfItem(atPath: temporary.path)
+            let fileSize = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+            guard fileSize > 1_048_576 else {
+                throw WhisperModelDownloadError.emptyDownload
+            }
+            // moveItem refuses to overwrite an existing file, so a repeated or
+            // racing download cannot silently replace a model already on disk.
+            try FileManager.default.moveItem(at: temporary, to: destination)
+            showModelConfirmation("\(model.name) downloaded")
+            await loadModels()
+        } catch {
+            whisperDownloadError = error.localizedDescription
+        }
+    }
+
+    private enum WhisperModelDownloadError: LocalizedError {
+        case alreadyExists
+        case emptyDownload
+        case httpStatus(Int)
+
+        var errorDescription: String? {
+            switch self {
+            case .alreadyExists:
+                return "A file with this model name already exists. Refresh the model list before trying again."
+            case .emptyDownload:
+                return "The model download was empty. Check your connection and try again."
+            case .httpStatus(let status):
+                return status == 0
+                    ? "The model server returned an invalid response."
+                    : "The model server returned HTTP \(status). Check your connection and try again."
+            }
         }
     }
 
@@ -783,6 +1253,7 @@ class AppState: ObservableObject {
 
     func setEngine(_ engine: String) async {
         guard engine != transcriptionEngine, !isChangingEngine, !isDownloadingVoz,
+              !isDeletingVoz, downloadingWhisperModel == nil,
               !isRecording, !transcriptionIsBusy else { return }
         isChangingEngine = true
         defer { isChangingEngine = false }
@@ -794,12 +1265,26 @@ class AppState: ObservableObject {
     }
 
     func downloadVoz() async {
-        guard !isDownloadingVoz, !isRecording, !transcriptionIsBusy else { return }
+        guard !isDownloadingVoz, !isDeletingVoz, downloadingWhisperModel == nil,
+              !modelIsBusy, !isChangingEngine, !isRecording, !transcriptionIsBusy else { return }
         isDownloadingVoz = true
         defer { isDownloadingVoz = false }
         if let response = await sendOperation(.vozDownload) {
             if let voz = response.voz { vozStatus = voz }
             showModelConfirmation("Voz model downloaded")
+        }
+        _ = await refreshStatus()
+    }
+
+    func deleteVozModel() async {
+        guard vozStatus?.downloaded == true, !isDeletingVoz, !isDownloadingVoz,
+              downloadingWhisperModel == nil, !isRecording, !transcriptionIsBusy,
+              !modelIsBusy else { return }
+        isDeletingVoz = true
+        defer { isDeletingVoz = false }
+        if let response = await sendOperation(.vozDelete) {
+            if let voz = response.voz { vozStatus = voz }
+            showModelConfirmation("Voz model deleted")
         }
         _ = await refreshStatus()
     }
@@ -859,6 +1344,10 @@ class AppState: ObservableObject {
     }
 
     func restartDaemon() async {
+        if isEnginePaused {
+            await startDaemon()
+            return
+        }
         let stopped = await sendOperation(.shutdown) != nil
         if stopped {
             try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -866,6 +1355,65 @@ class AppState: ObservableObject {
         connectionError = nil
         operationError = nil
         await connect()
+    }
+
+    private func restartDaemonForPermissionRefresh() async {
+        if isEnginePaused {
+            deviceControlRefreshMessage = "Saxon Engine is paused. Start it from General settings to refresh Device Control Access."
+            return
+        }
+        let stopped = await sendOperation(.shutdown) != nil
+        if stopped {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        connectionError = nil
+        operationError = nil
+        for attempt in 0..<8 {
+            if await refreshStatus() { return }
+            if attempt < 7 { try? await Task.sleep(nanoseconds: 300_000_000) }
+        }
+    }
+
+    func startDaemon() async {
+        engineServiceError = nil
+        do {
+            try await client.startEngineService()
+            isEnginePaused = false
+            connectionError = nil
+            await connect()
+        } catch {
+            engineServiceError = error.localizedDescription
+            daemonState = .error
+        }
+    }
+
+    func pauseDaemon() async {
+        guard !isRecording, !hasPendingRecording, !isChangingRecording,
+              !transcriptionIsBusy, !modelIsBusy, !isDownloadingVoz,
+              !isChangingEngine, !isChangingOutputMode, !isSavingCloud,
+              !isTestingCloud, !isChangingInputDevice,
+              !isSavingAutomaticMemoryManagement, !isSavingInactivityTimeout else {
+            engineServiceError = "Finish the current recording and model operation before pausing Saxon Engine."
+            return
+        }
+        engineServiceError = nil
+        isEnginePaused = true
+        stateRevision += 1
+        daemonState = .stopped
+        microphoneKeyShortcutActive = false
+        microphoneKeyShortcutError = nil
+        microphoneKeyShortcutAccessMessage = "Saxon Engine is paused. The microphone key will work again when the Engine starts."
+        do {
+            try await client.pauseEngineService()
+            connectionError = nil
+            engineServiceError = nil
+            await refreshLaunchAgentSetupStatus()
+        } catch {
+            isEnginePaused = false
+            engineServiceError = error.localizedDescription
+            await refreshLaunchAgentSetupStatus()
+            _ = await refreshStatus()
+        }
     }
 
     private func sendOperation(_ command: DaemonCommand) async -> IPCResponse? {
@@ -888,6 +1436,10 @@ class AppState: ObservableObject {
     }
 
     func refreshStatus() async -> Bool {
+        guard !isEnginePaused else {
+            daemonState = .stopped
+            return false
+        }
         let revision = stateRevision
         do {
             let response = try await client.send(.status)
@@ -916,7 +1468,7 @@ class AppState: ObservableObject {
         if connectionError != nil { connectionError = nil }
         let hadMicrophoneAccess = microphoneAuthorization == "authorized"
         if let microphoneStatus = response.microphone_authorization {
-            microphoneAuthorization = microphoneStatus
+            updateMicrophoneAuthorization(microphoneStatus)
         }
         if let enabled = response.keep_mic_warm { keepMicWarm = enabled }
         if let active = response.mic_warm_active { micWarmActive = active }
@@ -967,6 +1519,24 @@ class AppState: ObservableObject {
                 operationError = nil
             }
         }
+        if let event = response.shortcut_event,
+           let timestamp = response.shortcut_event_ms,
+           timestamp > 0,
+           timestamp != lastShortcutEventTimestamp {
+            lastShortcutEventTimestamp = timestamp
+            lastShortcutEvent = event
+            lastShortcutEventAt = Date(timeIntervalSince1970: Double(timestamp) / 1000)
+            shortcutFeedback = event == "f5_down"
+                ? "F5 press reached Saxon"
+                : "F5 release reached Saxon"
+            shortcutFeedbackTask?.cancel()
+            shortcutFeedbackTask = Task { [weak self] in
+                do { try await Task.sleep(nanoseconds: 5_000_000_000) }
+                catch { return }
+                guard let self, self.lastShortcutEventTimestamp == timestamp else { return }
+                self.shortcutFeedback = nil
+            }
+        }
         if !hadMicrophoneAccess, microphoneAuthorization == "authorized",
            keepMicWarm, !micWarmActive, !isChangingMicWarm, !pendingMicWarmEnable {
             pendingMicWarmEnable = true
@@ -981,6 +1551,7 @@ class AppState: ObservableObject {
 
     private func updateInjectionStatus(_ status: InjectionStatus) {
         if injectionStatus != status { injectionStatus = status }
+        refreshMicrophoneKeyShortcut()
         if status.available && operationErrorCode == "input_injection_unavailable" {
             operationError = nil
             operationErrorCode = nil
@@ -1035,6 +1606,10 @@ class AppState: ObservableObject {
                 do { try await Task.sleep(nanoseconds: 2_500_000_000) }
                 catch { return }
                 guard let self else { return }
+                if self.isEnginePaused {
+                    await self.refreshLaunchAgentSetupStatus()
+                    continue
+                }
                 await self.loadModels(showProgress: false)
                 await self.loadHistory()
                 await self.loadOutputMode()
@@ -1063,15 +1638,44 @@ class AppState: ObservableObject {
         }
         do {
             let response = try await client.send(.listModels)
+            if let storage = response.storage, modelStorage != storage { modelStorage = storage }
             guard response.ok, let models = response.models else {
                 modelInventoryError = response.message ?? response.error ?? "The daemon did not return a model list."
+                if availableModels.isEmpty {
+                    availableModels = Self.fallbackWhisperModels(in: modelStorage?.model_dir, loadedModel: loadedModel)
+                    isShowingFallbackModelCatalog = true
+                }
                 return
             }
-            if availableModels != models { availableModels = models }
-            if modelStorage != response.storage { modelStorage = response.storage }
+            let visibleModels = models.isEmpty
+                ? Self.fallbackWhisperModels(in: modelStorage?.model_dir, loadedModel: loadedModel)
+                : models
+            if availableModels != visibleModels { availableModels = visibleModels }
+            isShowingFallbackModelCatalog = models.isEmpty
             if modelInventoryError != nil { modelInventoryError = nil }
         } catch {
             modelInventoryError = "Could not refresh models: \(error.localizedDescription)"
+            if availableModels.isEmpty {
+                availableModels = Self.fallbackWhisperModels(in: modelStorage?.model_dir, loadedModel: loadedModel)
+                isShowingFallbackModelCatalog = true
+            }
+        }
+    }
+
+    private static func fallbackWhisperModels(in directory: String?, loadedModel: String) -> [DaemonModelInfo] {
+        let catalog: [(String, String, String)] = [
+            ("tiny", "ggml-tiny.bin", "Fastest, lowest accuracy"),
+            ("Whisper Small", "ggml-small.bin", "Fast, lower accuracy"),
+            ("Whisper Medium", "ggml-medium.bin", "Balanced speed and accuracy"),
+            ("Whisper Large", "ggml-large-v3.bin", "Best accuracy, slower")
+        ]
+        return catalog.map { name, path, description in
+            let file = directory.map { URL(fileURLWithPath: $0, isDirectory: true).appendingPathComponent(path) }
+            let attributes = file.flatMap { try? FileManager.default.attributesOfItem(atPath: $0.path) }
+            let size = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
+            let exists = attributes != nil || loadedModel == name
+            return DaemonModelInfo(name: name, path: path, description: description,
+                                   sizeBytes: size, available: exists, loaded: loadedModel == name)
         }
     }
 
@@ -1091,6 +1695,10 @@ class AppState: ObservableObject {
         detailsTask?.cancel()
         confirmationTask?.cancel()
         modelLoadTask?.cancel()
+        shortcutFeedbackTask?.cancel()
+        if let appActivationObserver {
+            NotificationCenter.default.removeObserver(appActivationObserver)
+        }
         cursorOverlayManager.stopMonitoring()
     }
 }

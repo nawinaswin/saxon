@@ -3,13 +3,13 @@
 
 namespace saxon {
 
-RecordingOperation RecordingSession::start() {
+RecordingOperation RecordingSession::start(uint64_t key_down_timestamp_ns) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (recording_) return {false, "recording_in_progress", "Already recording"};
     if (pending_) {
         return {false, "recording_pending", "Transcribe or discard the previous recording before starting another"};
     }
-    if (!capture_.startCapture()) {
+    if (!capture_.startCapture(key_down_timestamp_ns)) {
         return {false, "audio_capture_failed", capture_.getLastError()};
     }
     recording_ = true;
