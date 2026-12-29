@@ -202,8 +202,21 @@ def package(layout):
         raise RuntimeError("Distribution requires PROFILE=release and SAXON_SIGNING_IDENTITY")
     resources = list(products.glob("*.bundle"))
     tools = [daemon_source, cli_source, products / "vozd", products / "voz"]
+    checkouts = BUILD / "swiftpm/checkouts"
+    if not checkouts.is_dir():
+        raise RuntimeError(f"Missing SwiftPM checkouts needed to package dependency notices: {checkouts}")
+    package_notices = []
+    for checkout in sorted(checkouts.iterdir()):
+        if not checkout.is_dir():
+            continue
+        package_notices.extend(path for path in checkout.iterdir()
+                               if path.is_file() and path.name.lower().startswith(
+                                   ("license", "licence", "notice", "copying", "third_party_notices")))
+    if not package_notices:
+        raise RuntimeError(f"No license or notice files found in SwiftPM checkouts: {checkouts}")
     sources = [app_source, *tools,
-               REPO / "config/config.example.json", *resources]
+               REPO / "config/config.example.json", REPO / "LICENSE",
+               REPO / "THIRD_PARTY_NOTICES.md", *resources, *package_notices]
     for source in sources:
         if not source.exists(): raise RuntimeError(f"Missing build product: {source}")
     stamp = layout.build / "package.json"
@@ -241,6 +254,13 @@ def package(layout):
     for source, destination in pairs: shutil.copy2(source, destination)
     for resource in resources: shutil.copytree(resource, resource_dir / resource.name)
     shutil.copy2(REPO / "config/config.example.json", stage / "Contents/Resources/config.example.json")
+    shutil.copy2(REPO / "LICENSE", stage / "Contents/Resources/LICENSE.txt")
+    shutil.copy2(REPO / "THIRD_PARTY_NOTICES.md", stage / "Contents/Resources/THIRD_PARTY_NOTICES.md")
+    if package_notices:
+        notice_dir = stage / "Contents/Resources/ThirdPartyNotices"
+        notice_dir.mkdir()
+        for notice in package_notices:
+            shutil.copy2(notice, notice_dir / f"{notice.parent.name}-{notice.name}")
     write_plist(engine / "Contents/Info.plist", {
         "CFBundleIdentifier": layout.engine_id, "CFBundleName": layout.name + " Engine",
         "CFBundleDisplayName": layout.name + " Engine", "CFBundleExecutable": "saxdictationd",

@@ -8,7 +8,7 @@ model, plus the `vozd` helper used by Saxon's local engine selector.
 ## Requirements
 
 - macOS 15+ (the Core ML models need it)
-- Swift 6.2+ / Xcode 26+ (this machine: Swift 6.4, Xcode 27)
+- Swift 6.2+ / Xcode 26+
 - Apple silicon for Neural Engine performance (Intel Macs run Core ML on
   the CPU/GPU and will be much slower)
 
@@ -28,7 +28,9 @@ swift run voz path/to/recording.m4a --words
 
 The built binary is at `.build/debug/voz`. The first load after a
 download takes 10-30 s while Core ML prepares the model for the Neural
-Engine; every later load takes ~0.2 s. Subsequent runs need no network.
+Engine; every later load takes ~0.2 s. The downloaded model stays cached, though
+the SDK may still make license usage requests as described in the repository's
+[third-party notices](../THIRD_PARTY_NOTICES.md).
 
 ## Output
 
@@ -42,8 +44,7 @@ load 0.21 s · transcribe 1.83 s · 328.4x realtime (Neural Engine)
 ```
 
 The realtime factor is how many times faster than realtime the audio was
-transcribed; on the Neural Engine, 10 minutes of audio runs in about
-2 s on an M1 and under 1 s on an M3 Ultra (per the upstream docs).
+transcribed. Performance depends on the Mac and model version.
 
 ## Notes from the Voz docs
 
@@ -54,9 +55,7 @@ transcribed; on the Neural Engine, 10 minutes of audio runs in about
   timestamps land on 80 ms frames.
 - The model is 467 MB and is cached in the platform cache directory,
   shared with any other app using the SDK.
-- License: Desert Ant Labs Source-Available License 1.0
-  (license.desertant.com/1.0) — free for most apps, commercial license
-  at scale. Check before shipping in Saxon.
+- Voz is licensed under the [Desert Ant Labs Source-Available License 1.0](https://license.desertant.com/1.0), not an open-source license. The terms include a usage threshold and require visible attribution. See [Third-party notices](../THIRD_PARTY_NOTICES.md) before using or shipping the helper.
 
 ## Test in Saxon
 

@@ -114,6 +114,7 @@ void TextInjector::requestPermission() {
     // Keep the user-triggered request aligned with the Core Graphics API used
     // by the working event-tap probe. The system prompt is asynchronous, so
     // status continues checking after this call returns.
+    if (isAvailable()) return;
     if (!CGPreflightPostEventAccess()) CGRequestPostEventAccess();
 }
 

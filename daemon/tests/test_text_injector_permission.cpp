@@ -14,8 +14,7 @@ extern "C" IOHIDAccessType IOHIDCheckAccess(IOHIDRequestType type) {
     assert(type == kIOHIDRequestTypePostEvent);
     return liveAccess;
 }
-extern "C" bool IOHIDRequestAccess(IOHIDRequestType type) {
-    assert(type == kIOHIDRequestTypePostEvent);
+extern "C" bool CGRequestPostEventAccess(void) {
     ++requests;
     return false;
 }
@@ -40,6 +39,9 @@ int main() {
     liveAccess = kIOHIDAccessTypeDenied;
     assert(!TextInjector::isAvailable(&reason) && !reason.empty());
     assert(!TextInjector::permissionStatus().available);
+    TextInjector::requestPermission();
+    assert(requests == 0); // A cached Core Graphics grant suppresses its prompt.
+    cachedAccess = false;
     TextInjector::requestPermission();
     assert(requests == 1);
     liveAccess = kIOHIDAccessTypeUnknown;

@@ -4,7 +4,6 @@
 #include <cstring>
 #include <cstdlib>
 #include <csignal>
-#include <thread>
 #include <chrono>
 #include <sys/stat.h>
 
@@ -74,7 +73,7 @@ int main(int argc, char* argv[]) {
     while (!g_shutdown_requested && daemon.isRunning() && !daemon.shouldShutdown()) {
         daemon.logCaptureDiagnostics();
         daemon.maintainModels(memory_pressure.isHigh());
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        daemon.runMicrophoneKeyLoopIteration(std::chrono::milliseconds(100));
     }
 
     std::cout << "saxdictationd shutting down" << std::endl;

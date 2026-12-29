@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <condition_variable>
 #include <deque>
@@ -41,6 +42,9 @@ public:
     MicrophoneKeyMonitor& operator=(const MicrophoneKeyMonitor&) = delete;
 
     void refresh();
+    // The daemon's main loop owns the Core Graphics tap and its run loop.
+    // IPC workers only request state changes through refresh()/setEnabled().
+    void runMainLoopIteration(std::chrono::milliseconds timeout);
     void setEnabled(bool enabled);
     void beginTest();
     void stopTest();
@@ -50,22 +54,21 @@ private:
 #ifdef __APPLE__
     static CGEventRef callback(CGEventTapProxy proxy, CGEventType type,
                                CGEventRef event, void* user_info);
-    void runTapLoop();
+    void refreshOnMainThread();
+    void startTapOnMainThread();
+    void stopTapOnMainThread();
 #endif
     void enqueuePhase(bool down, uint64_t timestamp_ns);
     void runPhaseWorker();
-    void stopTapLoop();
 
     PhaseHandler handler_;
-    std::mutex tap_lifecycle_mutex_;
     mutable std::mutex mutex_;
     std::condition_variable phase_ready_;
-    std::condition_variable tap_startup_ready_;
     std::deque<std::pair<bool, uint64_t>> phases_;
-    std::thread tap_thread_;
     std::thread phase_thread_;
     bool shutting_down_ = false;
     bool enabled_ = true;
+    bool refresh_requested_ = false;
     bool tap_active_ = false;
     bool tap_starting_ = false;
     bool suppress_current_press_ = false;
@@ -81,7 +84,7 @@ private:
     const char* last_event_type_ = "none";
 #ifdef __APPLE__
     CFMachPortRef tap_ = nullptr;
-    CFRunLoopRef tap_run_loop_ = nullptr;
+    CFRunLoopSourceRef tap_source_ = nullptr;
 #endif
 };
 

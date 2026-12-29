@@ -22,7 +22,7 @@ struct KarabinerFallbackDisclosure: View {
     var body: some View {
         DisclosureGroup(isExpanded: $isExpanded) {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Use Karabiner-Elements only if Saxon’s built-in microphone-key listener cannot be enabled, or if you want to choose a different key. Karabiner must be installed and running.")
+                Text("Use Karabiner-Elements only if Saxon’s built-in microphone-key tap cannot be enabled, or if you want to choose a different key. Karabiner must be installed and running.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -517,7 +517,7 @@ struct SettingsView: View {
             }
             if appState.microphoneKeyShortcutActive {
                 Button(appState.isTestingMicrophoneKeyShortcut
-                       ? "Listening… Press and Release the Microphone Key"
+                       ? "Testing… Press and Release the Microphone Key"
                        : "Test Microphone Key") {
                     if appState.isTestingMicrophoneKeyShortcut {
                         appState.stopMicrophoneKeyShortcutTest()

@@ -7,7 +7,7 @@
 
 ## Requirements
 
-- Source targets macOS 15 or newer. Packaging raises the declared minimum if a supplied library requires a newer OS. The local Whisper build used during this audit requires macOS 26, so the resulting bundle declares macOS 26+. To support macOS 15, rebuild that external dependency with a 15.0 deployment target too.
+- Source targets macOS 15 or newer. Packaging raises the declared minimum if a supplied library requires a newer OS. To target macOS 15, build external dependencies with a 15.0 deployment target too.
 - Apple's Swift 6.2 or newer toolchain with the macOS SDK, CMake 3.20+, Python 3.9+, and a C++20 compiler. SQLite and Apple frameworks come from the macOS SDK.
 - A built whisper.cpp checkout or install prefix. The default search location is `~/whisper.cpp`; configure another with `./scripts/build.sh -DWHISPER_ROOT=/path/to/whisper.cpp`. Repeat with `PROFILE=release` for that profile's separate CMake cache.
 - Network access on the first SwiftPM build to fetch the versions pinned in `voz/Package.resolved`. `make resolve` is the explicit dependency-resolution command.
@@ -109,7 +109,7 @@ SAXON_SIGNING_IDENTITY='certificate name or SHA-1' make all
 
 Reinstall verifies both bundles and retains the existing executable files when their signed bundle hashes match. Its output identifies the engine that needs typing permission and reports whether that engine's designated requirement changed. It also unregisters the selected profile's packaged and intermediate GUI build copies from LaunchServices before registering the installed bundle. This does not remove entries from macOS privacy settings or reset permissions. Build products remain on disk for incremental compilation; the `~/bin` CLI is a symlink into the installed engine, not a separate installation. Use `make PROFILE=release diagnose` (or `PROFILE=dev`) to see the actual paths and live permission result. Repeated identical reinstalls cannot repair a denied grant.
 
-Moving from the old loose `saxdictationd` installation to the engine bundle, changing signing identities, or switching dev/release profiles can require one new grant. No script can transfer an old grant to new code. This machine had no valid code-signing identity during validation, so certificate-backed permission continuity remains untested. Apple's [code-signing requirements](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements) explain how code identity controls access to privacy-protected resources.
+Moving from the old loose `saxdictationd` installation to the engine bundle, changing signing identities, or switching dev/release profiles can require one new grant. No script can transfer an old grant to new code. Certificate-backed permission continuity should be validated with the signing identity used for distribution. Apple's [code-signing requirements](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements) explain how code identity controls access to privacy-protected resources.
 
 | Permission | Needed by / behavior |
 | --- | --- |

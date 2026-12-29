@@ -18,7 +18,7 @@ int main() {
     timeline.begin(start);
     assert(timeline.snapshot(start + 10ms, false).health == "starting");
     // A backend may deliver its first buffer before its start method returns.
-    timeline.received(160, start + 25ms);
+    timeline.received(160, start + 25ms, 0, 16000);
     timeline.backendStarted(start + 40ms);
     report = timeline.snapshot(start + 50ms, true);
     assert(report.session_id == 1 && report.health == "streaming");
@@ -30,9 +30,9 @@ int main() {
     assert(timeline.snapshot(start + 2024ms, true).health == "streaming");
     report = timeline.snapshot(start + 2025ms, true);
     assert(report.health == "stalled" && report.max_audio_gap_ms == 2000);
-    timeline.received(80, start + 2200ms);
+    timeline.received(80, start + 2200ms, 0, 16000);
     report = timeline.snapshot(start + 2250ms, true);
-    assert(report.health == "streaming" && report.max_audio_gap_ms == 2175);
+    assert(report.health == "streaming" && report.max_audio_gap_ms == 2165);
     assert(*report.first_audio_ms == 25 && report.received_samples == 240);
 
     timeline.beginStop(false);
@@ -43,7 +43,7 @@ int main() {
     report = timeline.snapshot(start + 1h, false);
     assert(report.health == "stopped" && report.elapsed_ms == 2300);
     assert(report.finished);
-    assert(*report.last_audio_age_ms == 100 && report.max_audio_gap_ms == 2175);
+    assert(*report.last_audio_age_ms == 100 && report.max_audio_gap_ms == 2165);
     assert(report.received_samples == 240);
 
     // A pending permission prompt is waiting, not a failed or stalled stream.

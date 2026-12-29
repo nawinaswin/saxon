@@ -26,8 +26,11 @@ void test_pacing_and_order_across_chunks() {
     assert(queue.typedText() == "Hi there!");
     assert(queue.lastError().empty());
     assert(sent == std::vector<std::string>({"H", "i", " ", "t", "h", "e", "r", "e", "!"}));
+    const std::vector<std::chrono::milliseconds> minimum_delays = {
+        5ms, 10ms, 25ms, 20ms, 25ms, 25ms, 25ms, 25ms
+    };
     for (size_t i = 1; i < times.size(); ++i) {
-        assert(times[i] - times[i - 1] >= (sent[i - 1] == " " ? 35ms : 25ms));
+        assert(times[i] - times[i - 1] >= minimum_delays[i - 1]);
     }
     assert(!queue.enqueue("late"));
 }

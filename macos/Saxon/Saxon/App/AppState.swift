@@ -310,7 +310,7 @@ class AppState: ObservableObject {
         self.copyTranscription = copyTranscription
         cursorAnimationEnabled = preferences.object(forKey: "cursorAnimationEnabled") as? Bool ?? true
         menuBarAnimationEnabled = preferences.object(forKey: "menuBarAnimationEnabled") as? Bool ?? true
-        showDarkDockIconWhileSettingsOpen = preferences.object(forKey: Self.darkDockIconPreferenceKey) as? Bool ?? false
+        showDarkDockIconWhileSettingsOpen = preferences.object(forKey: Self.darkDockIconPreferenceKey) as? Bool ?? true
         pasteAfterCopy = preferences.object(forKey: Self.pasteAfterCopyPreferenceKey) as? Bool ?? true
         microphoneKeyShortcutEnabled = preferences.object(forKey: Self.microphoneKeyShortcutPreferenceKey) as? Bool ?? true
         cursorOverlayManager.setEnabled(cursorAnimationEnabled)
@@ -447,7 +447,7 @@ class AppState: ObservableObject {
         }
         injectionSettingsOpenedAt = Date()
         returnedFromInjectionSettings = false
-        microphoneKeyShortcutAccessMessage = "Enable Saxon Engine under \(SaxonPrivacySettings.keyboardControlPermissionName). The Engine uses this Device Control Access grant for both microphone-key suppression and text output."
+        microphoneKeyShortcutAccessMessage = "Enable Saxon under \(SaxonPrivacySettings.keyboardControlPermissionName). Saxon Engine access is reported separately in diagnostics."
     }
 
     func retryMicrophoneKeyListener() {
@@ -521,7 +521,7 @@ class AppState: ObservableObject {
             microphoneKeyShortcutAccessMessage = nil
         } else if device?.listener_starting == true {
             microphoneKeyShortcutError = nil
-            microphoneKeyShortcutAccessMessage = "Saxon Engine is starting the microphone-key listener…"
+            microphoneKeyShortcutAccessMessage = "Saxon Engine is starting the microphone-key tap…"
         } else if microphoneKeyShortcutNeedsPermission {
             microphoneKeyShortcutError = nil
         } else if let detail = device?.listener_error, !detail.isEmpty {
@@ -545,7 +545,7 @@ class AppState: ObservableObject {
             }
         } else if device?.testing == true {
             isTestingMicrophoneKeyShortcut = true
-            microphoneKeyShortcutTestMessage = "Listening for the microphone key. Press and release it to verify access."
+            microphoneKeyShortcutTestMessage = "The microphone-key tap is ready. Press and release the key to verify it."
         }
     }
 
@@ -934,17 +934,9 @@ class AppState: ObservableObject {
     /// that need the native prompt, but never present it after access is known
     /// to be granted.
     func requestInputInjection() async {
-        if injectionStatus?.device_control?.permission_granted != true {
-            _ = await loadOutputMode()
-        }
-        guard injectionStatus?.device_control?.permission_granted != true,
-              !isRecording, !hasPendingRecording, !transcriptionIsBusy else { return }
-        guard let response = await sendOperation(.requestInputInjection) else { return }
-        if let injection = response.injection {
-            updateInjectionStatus(injection)
-        } else {
-            _ = await loadOutputMode()
-        }
+        guard !isRecording, !hasPendingRecording, !transcriptionIsBusy else { return }
+        SaxonPrivacySettings.requestMainAppDeviceControl()
+        _ = await loadOutputMode()
     }
 
     func openInjectionPermissionSettings() {

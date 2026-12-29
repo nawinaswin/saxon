@@ -1,8 +1,15 @@
 import Foundation
 import SwiftUI
 import AppKit
+import CoreGraphics
 
 @MainActor enum SaxonPrivacySettings {
+    static var mainAppDeviceControlGranted: Bool { CGPreflightPostEventAccess() }
+
+    static func requestMainAppDeviceControl() {
+        if !CGPreflightPostEventAccess() { CGRequestPostEventAccess() }
+    }
+
     @discardableResult
     static func open(_ anchor: String) -> Bool {
         let host: String

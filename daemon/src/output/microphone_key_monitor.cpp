@@ -1,8 +1,10 @@
 #include "output/microphone_key_monitor.h"
 
 #include <chrono>
+#include <thread>
 
 #ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
 #endif
 
 namespace saxon {
@@ -12,7 +14,9 @@ MicrophoneKeyMonitor::MicrophoneKeyMonitor(PhaseHandler handler)
       phase_thread_(&MicrophoneKeyMonitor::runPhaseWorker, this) {}
 
 MicrophoneKeyMonitor::~MicrophoneKeyMonitor() {
-    stopTapLoop();
+#ifdef __APPLE__
+    stopTapOnMainThread();
+#endif
     {
         std::lock_guard<std::mutex> lock(mutex_);
         shutting_down_ = true;
@@ -22,66 +26,32 @@ MicrophoneKeyMonitor::~MicrophoneKeyMonitor() {
 }
 
 void MicrophoneKeyMonitor::refresh() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    refresh_requested_ = true;
+    if (enabled_ && !tap_active_) {
+        tap_starting_ = true;
+        listener_error_ = "Waiting for Saxon Engine to start the microphone-key tap.";
+    }
+}
+
+void MicrophoneKeyMonitor::runMainLoopIteration(std::chrono::milliseconds timeout) {
 #ifdef __APPLE__
-    std::lock_guard<std::mutex> lifecycle_lock(tap_lifecycle_mutex_);
-    // Match the working standalone probe's Core Graphics authorization check.
-    // IOHIDCheckAccess is used by the text injector, but it is not the probe's
-    // preflight for creating this Quartz event tap.
-    const bool permitted = CGPreflightPostEventAccess();
-    std::thread completed_thread;
-    bool should_start = false;
-    bool should_stop = false;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        should_stop = !permitted || !enabled_;
-        if (!permitted) {
-            testing_ = false;
-            test_key_down_ = false;
-            test_passed_ = false;
-            listener_error_ = "macOS reports PostEvent access as unavailable to Saxon Engine.";
-        }
-        if (permitted && enabled_ && !tap_active_ && !tap_starting_) {
-            if (tap_thread_.joinable()) completed_thread = std::move(tap_thread_);
-            tap_starting_ = true;
-            listener_error_ = "Starting the microphone-key event tap…";
-            should_start = true;
-        }
-    }
-    if (completed_thread.joinable()) completed_thread.join();
-    if (should_start) {
+    auto refresh_if_requested = [this] {
+        bool requested = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (enabled_) tap_thread_ = std::thread(&MicrophoneKeyMonitor::runTapLoop, this);
-            else {
-                tap_starting_ = false;
-                tap_startup_ready_.notify_all();
-            }
+            requested = refresh_requested_;
+            refresh_requested_ = false;
         }
-        std::unique_lock<std::mutex> lock(mutex_);
-        tap_startup_ready_.wait_for(lock, std::chrono::seconds(1), [this] { return !tap_starting_; });
-    }
-    if (should_stop) {
-        // The lifecycle lock serializes run-loop ownership, so do the stop
-        // inline rather than recursively entering stopTapLoop().
-        CFRunLoopRef run_loop = nullptr;
-        bool release_key = false;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (tap_run_loop_) {
-                run_loop = tap_run_loop_;
-                CFRetain(run_loop);
-            }
-            release_key = key_is_down_ && !suppress_current_press_;
-            key_is_down_ = false;
-            suppress_current_press_ = false;
-        }
-        if (release_key) enqueuePhase(false, 0);
-        if (run_loop) {
-            CFRunLoopStop(run_loop);
-            CFRelease(run_loop);
-        }
-        if (tap_thread_.joinable() && tap_thread_.get_id() != std::this_thread::get_id()) tap_thread_.join();
-    }
+        if (requested) refreshOnMainThread();
+    };
+
+    refresh_if_requested();
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode,
+        std::chrono::duration<double>(timeout).count(), false);
+    refresh_if_requested();
+#else
+    std::this_thread::sleep_for(timeout);
 #endif
 }
 
@@ -93,10 +63,11 @@ void MicrophoneKeyMonitor::setEnabled(bool enabled) {
             testing_ = false;
             test_key_down_ = false;
             test_passed_ = false;
+            tap_starting_ = false;
+            listener_error_.clear();
         }
     }
-    if (enabled) refresh();
-    else stopTapLoop();
+    refresh();
 }
 
 void MicrophoneKeyMonitor::beginTest() {
@@ -153,34 +124,36 @@ void MicrophoneKeyMonitor::runPhaseWorker() {
     }
 }
 
-void MicrophoneKeyMonitor::stopTapLoop() {
 #ifdef __APPLE__
-    std::lock_guard<std::mutex> lifecycle_lock(tap_lifecycle_mutex_);
-    CFRunLoopRef run_loop = nullptr;
-    bool release_key = false;
+void MicrophoneKeyMonitor::refreshOnMainThread() {
+    // This preflight belongs to the Engine process, which owns the tap. The UI
+    // reports this Engine result over IPC rather than checking its own grant.
+    const bool permitted = CGPreflightPostEventAccess();
+    bool should_start = false;
+    bool should_stop = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (tap_run_loop_) {
-            run_loop = tap_run_loop_;
-            CFRetain(run_loop);
+        should_stop = !permitted || !enabled_;
+        if (!permitted) {
+            testing_ = false;
+            test_key_down_ = false;
+            test_passed_ = false;
+            tap_starting_ = false;
+            listener_error_ = "Device Control access is not available to Saxon Engine.";
+        } else if (!enabled_) {
+            tap_starting_ = false;
+            listener_error_.clear();
+        } else if (!tap_active_ && !tap_) {
+            tap_starting_ = true;
+            listener_error_ = "Starting the microphone-key tap…";
+            should_start = true;
         }
-        release_key = key_is_down_ && !suppress_current_press_;
-        key_is_down_ = false;
-        suppress_current_press_ = false;
     }
-    if (release_key) enqueuePhase(false, 0);
-    if (run_loop) {
-        CFRunLoopStop(run_loop);
-        CFRelease(run_loop);
-    }
-    if (tap_thread_.joinable() && tap_thread_.get_id() != std::this_thread::get_id()) {
-        tap_thread_.join();
-    }
-#endif
+    if (should_stop) stopTapOnMainThread();
+    if (should_start) startTapOnMainThread();
 }
 
-#ifdef __APPLE__
-void MicrophoneKeyMonitor::runTapLoop() {
+void MicrophoneKeyMonitor::startTapOnMainThread() {
     const CGEventMask mask = (CGEventMask(1) << kCGEventKeyDown) |
                              (CGEventMask(1) << kCGEventKeyUp);
     CFMachPortRef new_tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap,
@@ -189,7 +162,6 @@ void MicrophoneKeyMonitor::runTapLoop() {
         std::lock_guard<std::mutex> lock(mutex_);
         tap_starting_ = false;
         listener_error_ = "CGEventTapCreate returned null for Saxon's active microphone-key tap. Device Control is reported as granted; this diagnostic does not establish that another permission is needed.";
-        tap_startup_ready_.notify_all();
         return;
     }
 
@@ -199,8 +171,7 @@ void MicrophoneKeyMonitor::runTapLoop() {
         CFRelease(new_tap);
         std::lock_guard<std::mutex> lock(mutex_);
         tap_starting_ = false;
-        listener_error_ = "CGMachPortCreateRunLoopSource failed while creating the microphone-key listener.";
-        tap_startup_ready_.notify_all();
+        listener_error_ = "Saxon could not attach the microphone-key tap to its event loop.";
         return;
     }
 
@@ -209,16 +180,11 @@ void MicrophoneKeyMonitor::runTapLoop() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         can_run = enabled_ && CGPreflightPostEventAccess();
-        if (can_run) {
-            tap_ = new_tap;
-            tap_run_loop_ = run_loop;
-            CFRetain(tap_run_loop_);
-        } else {
-            listener_error_ = enabled_
-                ? "The listener could not start because the event-tap PostEvent preflight is not granted."
-                : "The microphone-key listener is disabled.";
+        if (!can_run) {
             tap_starting_ = false;
-            tap_startup_ready_.notify_all();
+            listener_error_ = enabled_
+                ? "Device Control access is not available to Saxon Engine."
+                : "";
         }
     }
     if (!can_run) {
@@ -232,46 +198,55 @@ void MicrophoneKeyMonitor::runTapLoop() {
     if (!CGEventTapIsEnabled(new_tap)) {
         CFRunLoopRemoveSource(run_loop, source, kCFRunLoopCommonModes);
         CFRelease(source);
+        CFMachPortInvalidate(new_tap);
+        CFRelease(new_tap);
         {
             std::lock_guard<std::mutex> lock(mutex_);
             tap_active_ = false;
             tap_starting_ = false;
-            tap_ = nullptr;
-            listener_error_ = "CGEventTapEnable did not leave the microphone-key event tap active.";
-            CFRelease(tap_run_loop_);
-            tap_run_loop_ = nullptr;
-            tap_startup_ready_.notify_all();
+            listener_error_ = "macOS did not activate the microphone-key tap.";
         }
-        CFMachPortInvalidate(new_tap);
-        CFRelease(new_tap);
         return;
     }
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        tap_ = new_tap;
+        tap_source_ = source;
         tap_active_ = true;
         tap_starting_ = false;
         listener_error_.clear();
-        tap_startup_ready_.notify_all();
     }
+}
 
-    CFRunLoopRun();
-    CFRunLoopRemoveSource(run_loop, source, kCFRunLoopCommonModes);
-    CFRelease(source);
-    CGEventTapEnable(new_tap, false);
-    CFMachPortInvalidate(new_tap);
+void MicrophoneKeyMonitor::stopTapOnMainThread() {
+    CFMachPortRef tap = nullptr;
+    CFRunLoopSourceRef source = nullptr;
+    bool release_key = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        tap = tap_;
+        source = tap_source_;
         tap_active_ = false;
         tap_starting_ = false;
         tap_ = nullptr;
-        if (enabled_ && listener_error_.empty()) {
-            listener_error_ = "The microphone-key event tap stopped unexpectedly.";
-        }
-        if (tap_run_loop_) CFRelease(tap_run_loop_);
-        tap_run_loop_ = nullptr;
+        tap_source_ = nullptr;
+        testing_ = false;
+        test_key_down_ = false;
+        release_key = key_is_down_ && !suppress_current_press_;
+        key_is_down_ = false;
+        suppress_current_press_ = false;
     }
-    CFRelease(new_tap);
+    if (release_key) enqueuePhase(false, 0);
+    if (source) {
+        CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
+        CFRelease(source);
+    }
+    if (tap) {
+        CGEventTapEnable(tap, false);
+        CFMachPortInvalidate(tap);
+        CFRelease(tap);
+    }
 }
 
 CGEventRef MicrophoneKeyMonitor::callback(CGEventTapProxy, CGEventType type,

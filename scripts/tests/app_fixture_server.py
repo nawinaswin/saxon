@@ -80,6 +80,8 @@ with socket.socket(socket.AF_UNIX) as server:
                 if bad_status: response["output_mode"] = 42
             elif command == "list_models":
                 response = {"ok": False, "message": "Inventory unavailable"} if bad_models else models
+            elif command == "list_audio_devices":
+                response.update(audio_devices=[], input_device="")
             elif command == "list_history": response["entries"] = []
             elif command == "transcribe_recording":
                 response.update(transcription="The complete Voz transcript.", pending_recording=False)

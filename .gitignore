@@ -1,5 +1,6 @@
 # Build artifacts
 build/
+dist/
 cmake-build-*/
 daemon/Testing/
 *.o
@@ -35,6 +36,8 @@ xcuserdata/
 # IDE
 .idea/
 .vscode/
+.kilo/
+.todo
 
 # Local config
 config/local.json

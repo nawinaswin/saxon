@@ -4,7 +4,7 @@ Local-first macOS dictation using whisper.cpp, Core Audio, a C++ daemon, and a S
 
 ## Overview
 
-`saxdictationd` is a local daemon that manages Whisper inference, audio capture, and transcription history. A lightweight SwiftUI menu-bar app communicates with it over a Unix domain socket. No network services are exposed, and nothing leaves the machine unless you turn on cloud transcription, which is off by default.
+`saxdictationd` is a local daemon that manages speech recognition, audio capture, and transcription history. A lightweight SwiftUI menu-bar app communicates with it over a Unix domain socket. Audio stays on your Mac unless you enable cloud transcription. Builds, model downloads, and the Voz SDK's license usage signal can use the network; the Voz vendor says its signal contains no audio or transcript. See [Third-party notices](THIRD_PARTY_NOTICES.md) for the SDK terms.
 
 ## Build, develop and install
 
@@ -41,7 +41,6 @@ continued engine development.
 See [the macOS workflow](docs/installation.md) for the complete command table,
 LLDB debugging, profile paths, signing, permission repair, migrations, GUI/speech
 tests and the differences between clean, uninstall, dev reset and confirmed purge.
-The [audit results](docs/workflow-audit.md) list executed checks and remaining limitations.
 
 The menu-bar item stays deliberately shallow: live status, the record control, warm mode, and recent transcriptions. Everything else — model selection, model management, cloud transcription, language, audio, and history — lives in the settings window, opened from the popover with the app symbol. Recent transcriptions offer a **Copy** context-menu action. The CLI's `start`/`stop` commands support hold-to-talk bindings and paste the result into the focused app. See [Installation](docs/installation.md) for permissions and paths.
 
@@ -233,6 +232,7 @@ The same operations are available from the CLI:
 - [Installation](docs/installation.md)
 - [Troubleshooting](docs/troubleshooting.md)
 - [macOS Audio Notes](docs/macos-audio-notes.md)
+- [Third-party notices](THIRD_PARTY_NOTICES.md)
 
 
 ## Credits
@@ -243,4 +243,5 @@ The same operations are available from the CLI:
 
 ## License
 
-MIT
+Saxon-authored source is licensed under the MIT License. Voz and some build-time
+dependencies have separate terms; see [Third-party notices](THIRD_PARTY_NOTICES.md).

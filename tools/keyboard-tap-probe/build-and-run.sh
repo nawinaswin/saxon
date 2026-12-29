@@ -31,7 +31,11 @@ with open(sys.argv[1], 'wb') as file:
         'NSAccessibilityUsageDescription': 'The probe tests whether macOS delivers keyboard events to an active event tap.',
     }, file, sort_keys=True)
 PY
-codesign --force --sign - --identifier com.saxon.keyboard-tap-probe "$APP_BUNDLE"
+codesign --force --sign - \
+  --identifier com.saxon.keyboard-tap-probe \
+  --requirements '=designated => identifier "com.saxon.keyboard-tap-probe"' \
+  "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
-open -n "$APP_BUNDLE"
-exec tail -n +1 -f /private/tmp/saxon-keyboard-tap-probe.log
+echo "Built and signed: $APP_BUNDLE"
+echo 'Stable permission identity: com.saxon.keyboard-tap-probe'
+echo "Run in the current terminal with: \"$APP_EXECUTABLE\""

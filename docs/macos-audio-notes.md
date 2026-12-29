@@ -325,7 +325,7 @@ cat > /tmp/test-config.json << 'EOF'
     "input_device": null
   },
   "whisper": {
-    "model_dir": "/Users/nashsak/whisper.cpp/models",
+    "model_dir": "/path/to/whisper.cpp/models",
     "language": "en", "threads": 4
   },
   "models": [{"name": "Whisper Medium", "path": "ggml-medium.bin"}],

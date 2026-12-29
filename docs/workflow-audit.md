@@ -1,10 +1,13 @@
 # Workflow audit — 2026-10-08
 
+This is a point-in-time maintainer record, not a release certification. Recheck
+the target macOS versions, signing identity, and manual workflows before a
+binary release.
+
 The implemented commands and ownership rules are documented in
 [Installation and development](installation.md). Validation ran on Apple Silicon,
 macOS 27.0.1, Apple Swift 6.4, CMake 4.4.3 and Python 3.14.7. The repository's
-existing staged work and old `voz/.build` tree were retained. No daily installation
-was replaced, no real history was deleted, and no TCC permission reset was run.
+local installation and TCC permissions were not changed.
 
 ## Findings addressed
 
@@ -19,8 +22,8 @@ was replaced, no real history was deleted, and no TCC permission reset was run.
   resource changes leave its ad-hoc bytes and requirement unchanged.
 - The C++ deployment target inherited the build machine's macOS version.
   It now targets 15.0; packaging examines the binaries and raises the bundle's
-  declared minimum for dependencies. This machine's Whisper dylibs require 26.0,
-  so both resulting apps correctly declare macOS 26.0 as their minimum.
+  declared minimum for dependencies. The external Whisper build used in this
+  validation required macOS 26.0, so bundles built with it declare macOS 26.0.
 - Installation could leave stale daemons/helpers or partially replaced files.
   The new installer stages and verifies first, refuses pending work, tracks exact
   executable paths, handles known old launch-agent labels, uses atomic CLI
@@ -72,8 +75,7 @@ model, without recording or injecting keystrokes.
 
 ## Remaining manual validation and limits
 
-- `security find-identity` reported **zero valid code-signing identities**.
-  Certificate-backed builds, continuity of a real grant across changed engine
+- Certificate-backed builds, continuity of a real grant across changed engine
   builds, notarization, stapling and Gatekeeper distribution were not tested.
   Ad-hoc signing cannot preserve a grant across arbitrary changed engine bytes.
 - Actual microphone capture, granting/revoking TCC, typing into another app,
@@ -96,5 +98,4 @@ model, without recording or injecting keystrokes.
   remain in private config files; this change does not migrate them to Keychain.
   External/custom data paths and shared SDK caches are intentionally outside purge.
 - Xcode emitted an unrelated CoreSimulator version warning while its macOS build
-  succeeded. The pre-existing `.todo` has whitespace errors; the scoped check on
-  workflow changes passes and that unrelated file was left alone.
+  succeeded.

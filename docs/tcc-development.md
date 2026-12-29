@@ -90,16 +90,16 @@ In Privacy & Security → Device Control and Data Access (Accessibility on older
 systems), click an old app's **name/row**, then the **minus** button at the bottom
 left. Turning off the switch revokes access but is not the remove operation.
 
-The intended selectable item for this checkout is:
+Replace `/path/to/saxon` with the path of your checkout. The intended selectable item is:
 
 ```text
-/Users/nashsak/repos/saxon/build/dev/Saxon Dev.app/Contents/Helpers/Saxon Engine.app
+/path/to/saxon/build/dev/Saxon Dev.app/Contents/Helpers/Saxon Engine.app
 ```
 
 In the Add chooser, use Command-Shift-G to navigate to the containing directory:
 
 ```text
-/Users/nashsak/repos/saxon/build/dev/Saxon Dev.app/Contents/Helpers/
+/path/to/saxon/build/dev/Saxon Dev.app/Contents/Helpers/
 ```
 
 Then select **Saxon Engine.app**, not the `Contents/MacOS/saxdictationd` file.
@@ -110,9 +110,9 @@ through a permission grant during this investigation. Apple's
 Command-Shift-G for Go to Folder.
 
 If Show Saxon Engine in Finder reveals a bare executable, compare the daemon's
-reported path with the
-path above: the source currently resolves bundled executable paths to the
-owning app, but falls back to the executable for a legacy unbundled daemon.
+reported path with the path above: the source currently resolves bundled
+executable paths to the owning app, but falls back to the executable for a
+legacy unbundled daemon.
 The executable path is intentionally more specific than the item Finder should
 reveal.
 

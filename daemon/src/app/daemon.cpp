@@ -172,10 +172,10 @@ bool Daemon::start() {
 }
 
 void Daemon::stop() {
-    microphone_key_monitor_.reset();
     if (ipc_server_) {
         ipc_server_->stop();
     }
+    microphone_key_monitor_.reset();
     if (state_.audio_capture) {
         state_.audio_capture->shutdown();
         logCaptureDiagnostics();
@@ -190,6 +190,14 @@ void Daemon::stop() {
     delete state_.config;
     state_.config = nullptr;
     running_ = false;
+}
+
+void Daemon::runMicrophoneKeyLoopIteration(std::chrono::milliseconds timeout) {
+    if (microphone_key_monitor_) {
+        microphone_key_monitor_->runMainLoopIteration(timeout);
+        return;
+    }
+    std::this_thread::sleep_for(timeout);
 }
 
 void Daemon::logCaptureDiagnostics() {

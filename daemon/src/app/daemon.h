@@ -3,6 +3,7 @@
 #include <string>
 #include <memory>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <cstdint>
 
@@ -52,6 +53,9 @@ public:
     std::string handleCommand(const std::string& request_json);
     // Called by the daemon loop; emits only capture health transitions.
     void logCaptureDiagnostics();
+    // Pump the session event tap on the same main run loop that owns daemon
+    // startup and shutdown. IPC workers request tap changes; this loop applies them.
+    void runMicrophoneKeyLoopIteration(std::chrono::milliseconds timeout);
     // Called by the main loop with the OS pressure signal. Never unloads during
     // capture, inference, download, or another lifecycle operation.
     void maintainModels(bool memory_pressure = false);

@@ -257,6 +257,8 @@ struct ModelManagementView: View {
                     .foregroundStyle(.secondary)
                 Link("Model source & weights", destination: URL(string: "https://huggingface.co/desert-ant-labs/voz")!)
                     .font(.caption2)
+                Link("Powered by Desert Ant Labs", destination: URL(string: "https://desertant.com")!)
+                    .font(.caption2)
                 Text(appState.vozStatus?.downloaded == true ? "Downloaded" :
                      appState.isDownloadingVoz ? "Downloading…" : "Not downloaded")
                     .font(.caption)

@@ -59,7 +59,6 @@ std::string Daemon::injectionResponseLocked() const {
 std::optional<std::string> Daemon::handleOutputCommand(
     const std::string& command, const std::string& request_json) {
     if (command == "get_output_mode") {
-        if (microphone_key_monitor_) microphone_key_monitor_->refresh();
         return okResponse(outputModeResponse());
     }
 
@@ -100,7 +99,6 @@ std::optional<std::string> Daemon::handleOutputCommand(
     }
 
     if (command == "get_input_injection") {
-        if (microphone_key_monitor_) microphone_key_monitor_->refresh();
         // The status object needs a key of its own: okResponse splices what it is
         // given straight after "ok":true, so a bare object here would produce
         // invalid JSON that no client can parse.
@@ -123,7 +121,6 @@ std::optional<std::string> Daemon::handleOutputCommand(
 
     if (command == "begin_microphone_key_test") {
         if (!microphone_key_monitor_) return errorResponse("device_control_unavailable", "The device-control listener is not running");
-        microphone_key_monitor_->refresh();
         microphone_key_monitor_->beginTest();
         return okResponse("\"injection\":" + injectionResponseLocked());
     }
